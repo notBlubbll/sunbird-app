@@ -9,7 +9,7 @@ The patch set is shared; each platform has its own loader target and packaging.
 | Platform | Directory | Status |
 |---|---|---|
 | Android | [`android/`](android/) | working: login, gateway, READY, hydration on `rory.server.spacebar.chat` |
-| Desktop (Windows) | [`desktop/`](desktop/) | in progress: debugging here first because the client has DevTools and a real console |
+| Desktop (Windows) | [`desktop/`](desktop/) | working on build 2498: entry-point stub loads `phoenix.dll`; API/CDN redirect, gateway hooked, account hydrates on `rory.server.spacebar.chat` |
 
 ## Why desktop first
 
