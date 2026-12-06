@@ -30,6 +30,12 @@ documented in [`android/docs/spacebar-incompatibilities.md`](android/docs/spaceb
 3. the gateway encoding is chosen by the URL, not by the bytes
 4. some routes are unimplemented (optional shims)
 
+API versions are *not* one of the differences: Spacebar mounts `/api/v6` through
+`/api/v10` (and unversioned `/api`) on the same router, so v9 and v10 paths are
+the same endpoints. The gateway is the strict half of the pair and accepts only
+`version=8`. Details in
+[`spacebar-incompatibilities.md` §6](android/docs/spacebar-incompatibilities.md#6-api-versions-http-is-version-agnostic-gateway-is-not).
+
 ## Repository layout
 
 ```

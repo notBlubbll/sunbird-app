@@ -19,6 +19,9 @@ Discord clients connect with `?v=9`. Spacebar ignores `v`, falls back to 8, and
 a client that believes it negotiated v9 talks to a v8 session. The patched
 client sends `?version=8&encoding=json` instead.
 
+This gate is on the **gateway only**. The HTTP API is a separate matter — see
+[API versions](#6-api-versions-http-is-version-agnostic-gateway-is-not).
+
 ## 2. `qos_token` is in the interface but not in the runtime schema
 
 `src/schemas/gateway/IdentifySchema.ts` declares `qos_token?: string` on the
@@ -75,8 +78,39 @@ URL. The patched client leaves compression off (plain JSON at v8), which is the
 most portable combination; a client with a working zlib-stream decoder can opt
 back in.
 
-## Notes
+## 6. API versions: HTTP is version-agnostic, gateway is not
 
+Discord's HTTP API changes shape between versions; Spacebar does not. Every
+versioned prefix is mounted on **one** router, `src/api/Server.ts`:
+
+```ts
+app.use("/api/v6", api);
+app.use("/api/v7", api);
+app.use("/api/v8", api);
+app.use("/api/v9", api);
+app.use("/api/v10", api); // https://discord.com/developers/docs/change-log#api-v10
+app.use("/api", api); // allow unversioned requests
+```
+
+So `/api/v9/...` and `/api/v10/...` are byte-identical endpoints, and even an
+unversioned `/api/...` works. Checked against the live instance: `v8`, `v9` and
+`v10` return the same status for `/gateway`, `/policies/instance/limits` and
+`/experiments`, and identical bodies where there is one. Only the URL prefix is
+different.
+
+Consequences for this patch set:
+
+- **No code change is needed.** The redirect is a prefix rewrite, so pointing a
+  client at `/api/v10` instead of `/api/v9` works today and returns the same
+  data. The path prefix is configurable where the redirects are declared.
+- **v10 is not "newer Spacebar"**, just another alias for the same handlers;
+  a route that 404s at v9 also 404s at v10 (verified).
+- The gateway is the opposite: it accepts **only** `version=8` and closes with
+  `Invalid_API_version` otherwise (item 1). API version and gateway version are
+  independent, so `https://api.rory.server.spacebar.chat/api/v10` alongside
+  `wss://gateway.rory.server.spacebar.chat/?version=8` is a valid combination.
+
+## Notes
 - `readyTimeoutMs` and the HELLO/IDENTIFY ordering were not implicated in any
   observed failure; the socket closes above are all explainable by 2 and 3.
 - The public instance advertises `encoding: ["etf","json"]` and
