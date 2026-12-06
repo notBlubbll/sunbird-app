@@ -88,7 +88,7 @@ index 60f0e10..da1591d 100644
  
  /// A guest-to-host UI batch without its 4 zero bytes, and the lock to hold
 diff --git a/crates/runtime-mobile/src/discord.rs b/crates/runtime-mobile/src/discord.rs
-index 7a607b8..3ce8ddb 100644
+index 7a607b8..c62abba 100644
 --- a/crates/runtime-mobile/src/discord.rs
 +++ b/crates/runtime-mobile/src/discord.rs
 @@ -16,8 +16,10 @@ use std::{
@@ -437,7 +437,7 @@ index 7a607b8..3ce8ddb 100644
  /// A plugin waiting for the user to authorize `client_id` in Phoenix's
  /// authorize screen, and Phoenix's request id once it sends the authorization.
  struct Authorizing {
-@@ -197,10 +520,38 @@ pub fn intercept_call(frame: &[u8]) -> Action {
+@@ -197,10 +520,39 @@ pub fn intercept_call(frame: &[u8]) -> Action {
     ) else {
        return Action::Pass;
     };
@@ -462,7 +462,8 @@ index 7a607b8..3ce8ddb 100644
 +      log::info!("api: {method} {url} id {id:?}");
 +   }
 +   #[cfg(feature = "shims")]
-+   if let Some(stub) = shim_body(&url)
++   if url.starts_with(SPACEBAR_API)
++      && let Some(stub) = shim_body(&url)
 +      && let Some(id) = call.args.field(keys.id).and_then(Value::as_i32)
 +   {
 +      SHIMMED
@@ -477,7 +478,7 @@ index 7a607b8..3ce8ddb 100644
        RequestAction::Pass => Action::Pass,
        RequestAction::Drop => Action::Drop,
        RequestAction::Replace(body) => {
-@@ -256,6 +607,23 @@ pub fn filter(bytes: &[u8]) -> Action {
+@@ -256,6 +608,23 @@ pub fn filter(bytes: &[u8]) -> Action {
     let Some(keys) = Numbers::get() else {
        return Action::Pass;
     };

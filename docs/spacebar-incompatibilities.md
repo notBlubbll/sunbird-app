@@ -64,7 +64,9 @@ are requested by Phoenix during post-READY hydration:
 
 The `shims` feature in this patch set answers them with empty 200s so the
 client can finish hydrating. A complete Spacebar build should implement the
-routes instead; the shim is off by default for that reason.
+routes instead; the shim is off by default for that reason, and it only
+applies to requests whose host was rewritten to the Spacebar API — a request
+left on another host keeps its normal route and answer.
 
 ## 5. Compression
 

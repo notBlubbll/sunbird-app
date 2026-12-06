@@ -31,7 +31,9 @@ between Phoenix's Rust guest and its Java host:
   outbound frame carrying one) to the configured instance, and strips
   `qos_token` from the gateway IDENTIFY payload.
 - `shims` feature: optional. Rewrites 404 answers for a fixed list of routes
-  the instance lacks into 200s with empty-but-valid bodies.
+  the instance lacks into 200s with empty-but-valid bodies. Only requests
+  aimed at the Spacebar API host are shimmed; everything else keeps its
+  normal route.
 - The localhost debug shell (`127.0.0.1:4242`) is forced on in these builds so
   the client can be diagnosed from the phone itself.
 - Sunbird's self-update is disabled, so the site's official build can never
