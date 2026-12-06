@@ -1,0 +1,764 @@
+diff --git a/crates/loader/Cargo.toml b/crates/loader/Cargo.toml
+index 27fa8fe..c3a25a7 100644
+--- a/crates/loader/Cargo.toml
++++ b/crates/loader/Cargo.toml
+@@ -25,10 +25,14 @@ zip          = { workspace = true }
+ android_logger = { workspace = true }
+ 
+ [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+-phoenix-runtime-mobile = { workspace = true }
++phoenix-runtime-mobile = { workspace = true, features = [ "spacebar" ] }
+ 
+ [target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
+ phoenix-runtime-desktop = { workspace = true }
+ 
++[features]
++spacebar = [ "phoenix-runtime/spacebar", "phoenix-runtime-mobile/spacebar" ]
++shims = [ "phoenix-runtime-mobile/shims" ]
++
+ [lints]
+ workspace = true
+diff --git a/crates/runtime-mobile/Cargo.toml b/crates/runtime-mobile/Cargo.toml
+index 1089686..5775881 100644
+--- a/crates/runtime-mobile/Cargo.toml
++++ b/crates/runtime-mobile/Cargo.toml
+@@ -5,6 +5,10 @@ edition.workspace = true
+ license.workspace = true
+ version.workspace = true
+ 
++[features]
++spacebar = [ "phoenix-runtime/spacebar" ]
++shims = []
++
+ [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+ base64            = { workspace = true }
+ flub              = { workspace = true }
+diff --git a/crates/runtime-mobile/src/bridge/mod.rs b/crates/runtime-mobile/src/bridge/mod.rs
+index 60f0e10..da1591d 100644
+--- a/crates/runtime-mobile/src/bridge/mod.rs
++++ b/crates/runtime-mobile/src/bridge/mod.rs
+@@ -137,10 +137,11 @@ fn haptics_locks(change: impl FnOnce(&mut Vec<(u64, String)>)) {
+ /// A guest-to-host call that is not a UI batch. `frame` reads the whole frame,
+ /// which only Discord's requests and theme need.
+ fn host_call(head: &[u8], frame: impl FnOnce() -> Vec<u8>) -> Action {
+-   if phoenix_runtime::remote::enabled()
+-      && let Some((module, method)) = phoenix_wire::HostCall::target(head)
+-   {
+-      phoenix_runtime::remote::record(&crate::debug::Trace::HostCall { module, method });
++   if let Some((module, method)) = phoenix_wire::HostCall::target(head) {
++      if phoenix_runtime::remote::enabled() {
++         phoenix_runtime::remote::record(&crate::debug::Trace::HostCall { module, method });
++      }
++      discord::log_new_module(module);
+    }
+    if haptics_disabled() && crate::host::is_module(head, crate::host::Module::Haptics) {
+       return Action::Drop;
+@@ -149,11 +150,29 @@ fn host_call(head: &[u8], frame: impl FnOnce() -> Vec<u8>) -> Action {
+       crate::settings::theme::set_theme(&frame());
+       return Action::Pass;
+    }
+-   if discord::wants(head) {
+-      discord::intercept_call(&frame())
+-   } else {
+-      Action::Pass
++   if let Some((module, _)) = phoenix_wire::HostCall::target(head)
++      && discord::is_gateway_module(module)
++   {
++      let bytes = frame();
++      discord::log_ws_frame("out", &bytes);
++      if let Action::Replace(replaced) = crate::host::rewrite_gateway_payload(&bytes) {
++         return Action::Replace(replaced);
++      }
++      return if discord::wants(head) {
++         discord::intercept_call(&bytes)
++      } else if discord::wants_ws(head) {
++         discord::intercept_ws(&bytes)
++      } else {
++         discord::redirect_frame(&bytes)
++      };
+    }
++if discord::wants(head) {
++       discord::intercept_call(&frame())
++    } else if discord::wants_ws(head) {
++       discord::intercept_ws(&frame())
++    } else {
++       discord::redirect_frame(&frame())
++    }
+ }
+ 
+ /// A guest-to-host UI batch without its 4 zero bytes, and the lock to hold
+diff --git a/crates/runtime-mobile/src/discord.rs b/crates/runtime-mobile/src/discord.rs
+index 7a607b8..3ce8ddb 100644
+--- a/crates/runtime-mobile/src/discord.rs
++++ b/crates/runtime-mobile/src/discord.rs
+@@ -16,8 +16,10 @@ use std::{
+    sync::{
+       LazyLock,
+       Mutex,
++      OnceLock,
+       PoisonError,
+       atomic::{
++         AtomicBool,
+          AtomicI32,
+          AtomicU64,
+          Ordering,
+@@ -59,6 +61,7 @@ use phoenix_wire::{
+    Value,
+    decode_dispatch,
+    edit_frames,
++   encode_host_event,
+ };
+ use serde::Deserialize;
+ 
+@@ -109,6 +112,326 @@ impl Numbers {
+ /// Far above the counter Phoenix numbers its own requests with.
+ const FIRST_ID: i32 = 0x5000_0000;
+ 
++/// Routes Spacebar does not implement, with the body a 200 answer carries
++/// instead. Without this the client gets a 404 mid-hydration and can stall.
++/// Off by default: a complete server answers these itself, so the shim is
++/// opt-in with the `shims` feature.
++#[cfg(feature = "shims")]
++const SHIMMED_ROUTES: [(&str, &str); 5] = [
++   ("/messages-log/private-channels/get", "{}"),
++   ("/users/@me/saved-messages", "{\"results\":[]}"),
++   ("/oauth2/account-linking-campaigns", "{}"),
++   ("/quests/@me", "{\"quests\":[],\"excluded_quests\":[]}"),
++   (
++      "/users/@me/virtual-currency/balance",
++      "{\"balance\":0,\"earned\":0,\"spent\":0}",
++   ),
++];
++
++/// The fake body for a request to `url`, when its route is missing upstream.
++#[cfg(feature = "shims")]
++fn shim_body(url: &str) -> Option<&'static str> {
++   let path = url.split('?').next().unwrap_or(url);
++   SHIMMED_ROUTES
++      .iter()
++      .find(|(route, _)| path.contains(route))
++      .map(|(_, body)| *body)
++}
++
++/// Request ids whose 404 answer should be replaced with a 200 and fake data.
++#[cfg(feature = "shims")]
++static SHIMMED: LazyLock<Mutex<HashMap<i32, &'static str>>> = LazyLock::new(Mutex::default);
++
++/// The Spacebar instance this build sends Discord's own API, CDN, and gateway
++/// traffic to (the public instance of the spacebarchat project).
++const SPACEBAR_API: &str = "https://api.rory.server.spacebar.chat";
++const SPACEBAR_CDN: &str = "https://cdn.rory.server.spacebar.chat";
++/// The gateway URL this build dials. Spacebar reads `version` (not `v`) and
++/// requires 8; anything else closes the socket with Invalid_API_version. The
++/// client appends its own `&v=…&compress=…`, which Spacebar ignores or
++/// rejects, so this query keeps only the keys the server honours.
++const SPACEBAR_GATEWAY: &str = "wss://gateway.rory.server.spacebar.chat:443/?version=8&encoding=json";
++
++/// Rewrites one of Discord's own URLs to this build's Spacebar instance, or
++/// `None` when the URL needs no change.
++fn spacebar_url(url: &str) -> Option<String> {
++   let after = |host: &str| url.strip_prefix(host).map(str::to_owned);
++   if let Some(path) = after("https://discord.com")
++      .or_else(|| after("https://discordapp.com"))
++      .or_else(|| after("https://api.discord.com"))
++      .or_else(|| after("https://canary.discord.com"))
++      .or_else(|| after("https://ptb.discord.com"))
++   {
++      return Some(format!("{SPACEBAR_API}{path}"));
++   }
++   if let Some(path) = after("https://cdn.discordapp.com").or_else(|| after("https://media.discordapp.net")) {
++      return Some(format!("{SPACEBAR_CDN}{path}"));
++   }
++   if url.starts_with("wss://gateway.discord.gg") {
++      return Some(SPACEBAR_GATEWAY.to_owned());
++   }
++   None
++}
++
++/// Rewrites Discord's own URLs to this build's Spacebar instance wherever they
++/// sit in a frame's arguments, so the field's name does not matter.
++fn redirect_strings(value: &mut Value) -> bool {
++   match value {
++      Value::Str(url) => match spacebar_url(url) {
++         Some(spacebar) => {
++            *url = spacebar;
++            true
++         }
++         None => false,
++      },
++      Value::Obj(fields) => {
++         let mut changed = false;
++         for (_, value) in fields.iter_mut() {
++            changed |= redirect_strings(value);
++         }
++         changed
++      }
++      Value::Arr(items) => {
++         let mut changed = false;
++         for value in items.iter_mut() {
++            changed |= redirect_strings(value);
++         }
++         changed
++      }
++      _ => false,
++   }
++}
++
++/// The Discord hosts an outbound frame can still name. Matched on the raw
++/// bytes first, so frames without one are never decoded.
++const DISCORD_HOSTS: [&[u8]; 5] = [
++   b"discord.com",
++   b"discordapp.com",
++   b"discordapp.net",
++   b"discord.gg",
++   b"discord.media",
++];
++
++/// Rewrites Discord's own URLs in any outbound frame the guest builds itself,
++/// such as an asset or image URL, not just the known API and gateway calls.
++/// Frames without a Discord host pass through untouched.
++pub fn redirect_frame(frame: &[u8]) -> Action {
++   let named = DISCORD_HOSTS.iter().any(|host| {
++      frame.windows(host.len()).any(|window| window == *host)
++   });
++   if !named {
++      return Action::Pass;
++   }
++   let Ok(mut call) = HostCall::decode(frame) else {
++      return Action::Pass;
++   };
++   if redirect_strings(&mut call.args) {
++      log::info!(
++         "bridge: frame redirected to Spacebar (module {} method {})",
++         call.module,
++         call.method
++      );
++      Action::Replace(call.encode())
++   } else {
++      Action::Pass
++   }
++}
++
++/// `WebSocket.open`'s numbers in the running build.
++static WS: OnceLock<Option<(u16, u16)>> = OnceLock::new();
++
++/// `WebSocket.open`'s numbers, read from the host table like any other call.
++fn ws_numbers() -> Option<(u16, u16)> {
++   *WS.get_or_init(|| {
++      let host = crate::host::table()?;
++      host.call(Method::WebSocketOpen)
++   })
++}
++
++/// The guest's first call to each host module, so the log shows which module
++/// number each one really is. Never includes arguments, which carry tokens.
++static SEEN: Mutex<Vec<u16>> = Mutex::new(Vec::new());
++
++pub fn log_new_module(module: u16) {
++   let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
++   if seen.len() < 128 && !seen.contains(&module) {
++      seen.push(module);
++      log::info!("bridge: first call to module {module}");
++   }
++}
++
++/// Whether an `invoke` frame starting with `head` opens a websocket, which is
++/// how the gateway connects.
++pub fn wants_ws(head: &[u8]) -> bool {
++   ws_numbers().is_some_and(|(module, open)| HostCall::target(head) == Some((module, open)))
++}
++
++/// Sends the gateway websocket to this build's Spacebar instance. Phoenix's
++/// compiled default dials Discord, so this is the other half of the redirect.
++pub fn intercept_ws(frame: &[u8]) -> Action {
++   if ws_numbers().is_none() {
++      return Action::Pass;
++   }
++   let Ok(mut call) = HostCall::decode(frame) else {
++      return Action::Pass;
++   };
++   if redirect_strings(&mut call.args) {
++      log::info!("bridge: websocket redirected to Spacebar");
++      Action::Replace(call.encode())
++   } else {
++      log::info!("bridge: websocket open, no discord URL to redirect");
++      Action::Pass
++   }
++}
++
++/// Whether `module` is the one `WebSocket.open` lives in, so its traffic is
++/// the gateway's.
++pub fn is_gateway_module(module: u16) -> bool {
++   ws_numbers().is_some_and(|(gateway, _)| gateway == module)
++}
++
++/// Logs every websocket frame the guest sends or receives, by kind and size
++/// only. The gateway's traffic is the only way to see whether IDENTIFY ever
++/// leaves and what the socket closes with. Payloads carry the token, so they
++/// never appear in the log.
++pub fn log_ws_frame(direction: &str, frame: &[u8]) {
++   let Ok(call) = HostCall::decode(frame) else {
++      return;
++   };
++   // `WebSocket.sendText`/`sendBinary` carry the gateway payload in the body.
++   let body = call.body;
++   if body.is_empty() {
++      return;
++   }
++   let kind = if body.first() == Some(&0x83) {
++      "ETF (binary erlang term)"
++   } else if matches!(body.first(), Some(b'{')) {
++      "JSON"
++   } else {
++      "unknown encoding"
++   };
++   log::info!(
++      "bridge: ws {direction} {kind}, {} bytes, module {} method {}",
++      body.len(),
++      call.module,
++      call.method
++   );
++   // The first identify is the one the server judges, so its shape is worth
++   // logging. The token is redacted and no other value is printed.
++   if kind == "JSON" && !IDENTIFY_LOGGED.load(Ordering::Relaxed) {
++      match serde_json::from_slice::<serde_json::Value>(&body) {
++         Ok(value) => {
++            if value.get("op").and_then(serde_json::Value::as_i64) == Some(2)
++               && !IDENTIFY_LOGGED.swap(true, Ordering::Relaxed)
++            {
++               let token = value
++                  .get("d")
++                  .and_then(|d| d.get("token"))
++                  .and_then(serde_json::Value::as_str)
++                  .unwrap_or_default();
++               log::info!(
++                  "bridge: identify token len {} dots {}",
++                  token.len(),
++                  token.matches('.').count()
++               );
++               let mut redacted = value;
++               redact(&mut redacted);
++               log::info!(
++                  "bridge: identify shape {}",
++                  serde_json::to_string(&redacted).unwrap_or_default()
++               );
++            }
++         }
++         Err(err) => log::warn!("bridge: outbound JSON is not valid JSON: {err}"),
++      }
++   }
++}
++
++/// Replaces every `token` with a placeholder so a log never carries a session.
++fn redact(value: &mut serde_json::Value) {
++   match value {
++      serde_json::Value::Object(map) => {
++         for (key, item) in map.iter_mut() {
++            if key == "token" {
++               *item = serde_json::Value::String("<redacted>".to_owned());
++            } else {
++               redact(item);
++            }
++         }
++      }
++      serde_json::Value::Array(items) => {
++         for item in items {
++            redact(item);
++         }
++      }
++      _ => {},
++   }
++}
++
++/// Logs the resolved `WebSocket.open` numbers once, and every module that
++/// carries a Discord host in one of its frames.
++static WS_NUMBERS_LOGGED: AtomicBool = AtomicBool::new(false);
++/// Whether the first identify payload has been logged.
++static IDENTIFY_LOGGED: AtomicBool = AtomicBool::new(false);
++
++pub fn log_ws_numbers() {
++   if WS_NUMBERS_LOGGED.swap(true, Ordering::Relaxed) {
++      return;
++   }
++   match ws_numbers() {
++      Some((module, open)) => log::info!("bridge: WebSocket.open is module {module} method {open}"),
++      None => log::warn!("bridge: WebSocket.open has no numbers in this build"),
++   }
++}
++
++/// Rewrites the 404 answers to routes this server lacks into 200s with empty
++/// data, so the client's hydration never sees the gap.
++#[cfg(feature = "shims")]
++fn apply_shims(bytes: &[u8], keys: Numbers) -> Option<Vec<u8>> {
++   let mut edits = Vec::new();
++   let Ok(items) = decode_dispatch(bytes) else {
++      return None;
++   };
++   for item in items {
++      let DispatchEvent::Host { event, args, .. } = item.event else {
++         continue;
++      };
++      if event != keys.http {
++         continue;
++      }
++      let Some(id) = args.field(keys.id).and_then(Value::as_i32) else {
++         continue;
++      };
++      let Some(stub) = SHIMMED
++         .lock()
++         .unwrap_or_else(PoisonError::into_inner)
++         .remove(&id)
++      else {
++         continue;
++      };
++      if args.field(keys.status).and_then(Value::as_i32) != Some(404) {
++         continue;
++      }
++      let mut args = args.clone();
++      if let Value::Obj(ref mut fields) = args {
++         for (key, value) in fields.iter_mut() {
++            if *key == keys.status {
++               *value = Value::I32(200);
++            }
++         }
++      }
++      let module = bytes
++         .get(item.offset + 2..item.offset + 4)
++         .and_then(|pair| pair.try_into().ok())
++         .map(u16::from_le_bytes)
++         .unwrap_or_default();
++      let frame = phoenix_wire::encode_host_event(module, event, &args, stub.as_bytes());
++      log::info!("api: shimmed id {id} to 200 with {}", stub);
++      edits.push((item.offset, Some(frame)));
++   }
++   (!edits.is_empty()).then(|| edit_frames(bytes, &edits))
++}
++
+ /// A plugin waiting for the user to authorize `client_id` in Phoenix's
+ /// authorize screen, and Phoenix's request id once it sends the authorization.
+ struct Authorizing {
+@@ -197,10 +520,38 @@ pub fn intercept_call(frame: &[u8]) -> Action {
+    ) else {
+       return Action::Pass;
+    };
+-   let (method, url) = (method.to_owned(), url.to_owned());
++let (method, url) = (method.to_owned(), url.to_owned());
++   // Redirect Phoenix's own API calls to this build's Spacebar instance before
++   // anything observes them, so the session base and the plugin filters follow.
++let redirected = spacebar_url(&url);
++   if let Some(ref spacebar) = redirected
++      && let Value::Obj(ref mut fields) = call.args
++   {
++      for (key, value) in fields.iter_mut() {
++         if *key == keys.url {
++            *value = Value::Str(spacebar.clone());
++         }
++      }
++   }
++   let changed = redirected.is_some();
++   let url = redirected.unwrap_or(url);
++   if changed {
++      let id = call.args.field(keys.id).and_then(Value::as_i32);
++      log::info!("api: {method} {url} id {id:?}");
++   }
++   #[cfg(feature = "shims")]
++   if let Some(stub) = shim_body(&url)
++      && let Some(id) = call.args.field(keys.id).and_then(Value::as_i32)
++   {
++      SHIMMED
++         .lock()
++         .unwrap_or_else(PoisonError::into_inner)
++         .insert(id, stub);
++   }
+    observe_call(&call, keys, &method, &url);
+    let headers = headers(&call.args, keys.headers);
+    match observe_request(&method, &url, &headers, &call.body).now_or_pass() {
++      RequestAction::Pass if changed => Action::Replace(call.encode()),
+       RequestAction::Pass => Action::Pass,
+       RequestAction::Drop => Action::Drop,
+       RequestAction::Replace(body) => {
+@@ -256,6 +607,23 @@ pub fn filter(bytes: &[u8]) -> Action {
+    let Some(keys) = Numbers::get() else {
+       return Action::Pass;
+    };
++   if phoenix_runtime::remote::enabled()
++      && let Ok(items) = decode_dispatch(bytes)
++   {
++      for item in items {
++         if let DispatchEvent::Host { event, args, .. } = item.event
++            && event == keys.http
++         {
++            let id = args.field(keys.id).and_then(Value::as_i32);
++            let status = args.field(keys.status).and_then(Value::as_i32);
++            log::info!("api reply id {id:?} status {status:?}");
++         }
++      }
++   }
++   #[cfg(feature = "shims")]
++   let shimmed = apply_shims(bytes, keys);
++   #[cfg(feature = "shims")]
++   let bytes = shimmed.as_deref().unwrap_or(bytes);
+    let watching = AUTHORIZING
+       .lock()
+       .unwrap_or_else(PoisonError::into_inner)
+diff --git a/crates/runtime-mobile/src/discord_update.rs b/crates/runtime-mobile/src/discord_update.rs
+index 6dd3783..d5a0086 100644
+--- a/crates/runtime-mobile/src/discord_update.rs
++++ b/crates/runtime-mobile/src/discord_update.rs
+@@ -250,7 +250,11 @@ pub fn open_page() {
+ }
+ 
+ /// Looks for a newer checked build, and offers it once no other banner shows.
++/// Off in the Spacebar build: this client no longer talks to Discord.
+ pub fn check() {
++   if cfg!(feature = "spacebar") {
++      return;
++   }
+    match newer() {
+       Ok(Some(build)) => {
+          log::info!("discord update: {} is ready", build.version_code);
+diff --git a/crates/runtime-mobile/src/host.rs b/crates/runtime-mobile/src/host.rs
+index 775c9dd..e736f7e 100644
+--- a/crates/runtime-mobile/src/host.rs
++++ b/crates/runtime-mobile/src/host.rs
+@@ -138,6 +138,95 @@ pub fn load() -> Result<(), LoadError> {
+    Ok(())
+ }
+ 
++/// Logs inbound gateway frames (the `Ws` host event) by size and, when the
++/// body is plain JSON, its op and dispatch name. Payload contents never appear.
++fn log_ws_events(bytes: &[u8]) {
++   let Some(ws) = table().and_then(|host| host.event(Event::Ws)) else {
++      return;
++   };
++   let Ok(items) = decode_dispatch(bytes) else {
++      return;
++   };
++   for item in items {
++      let DispatchEvent::Host { event, body, .. } = item.event else {
++         continue;
++      };
++      if event != ws || body.is_empty() {
++         continue;
++      }
++      let first = body.first().copied().unwrap_or_default();
++      if first == b'{' {
++         if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
++            let op = value.get("op").and_then(serde_json::Value::as_i64);
++            let name = value.get("t").and_then(serde_json::Value::as_str);
++            log::info!("bridge: ws in JSON op {op:?} {name:?}, {} bytes", body.len());
++            continue;
++         }
++      }
++      let kind = match first {
++         0x83 => "ETF",
++         0x78 => "zlib",
++         _ => "other",
++      };
++      log::info!("bridge: ws in {kind}, {} bytes", body.len());
++   }
++}
++
++/// Removes identify keys the server's runtime schema rejects. Spacebar's
++/// `IdentifySchema` object has no `qos_token` even though its TypeScript
++/// interface does, and unknown top-level keys close the socket with 4002.
++pub fn rewrite_gateway_payload(frame: &[u8]) -> Action {
++   let Ok(mut call) = HostCall::decode(frame) else {
++      return Action::Pass;
++   };
++   let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&call.body) else {
++      return Action::Pass;
++   };
++   if value.get("op").and_then(serde_json::Value::as_i64) != Some(2) {
++      return Action::Pass;
++   }
++   let Some(data) = value.get_mut("d").and_then(serde_json::Value::as_object_mut) else {
++      return Action::Pass;
++   };
++   if data.remove("qos_token").is_none() {
++      return Action::Pass;
++   }
++   let Ok(body) = serde_json::to_vec(&value) else {
++      return Action::Pass;
++   };
++   call.body = body;
++   log::info!("bridge: identify qos_token stripped");
++   Action::Replace(call.encode())
++}
++
++/// Logs the first two hundred inbound host events by number and size, so a
++/// close or error the client swallows still shows up. Never prints bodies.
++fn log_inbound_events(bytes: &[u8]) {
++   static LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++   if LOGGED.load(std::sync::atomic::Ordering::Relaxed) >= 200 {
++      return;
++   }
++   let Ok(items) = decode_dispatch(bytes) else {
++      return;
++   };
++   for item in items {
++      let DispatchEvent::Host { event, args, body } = item.event else {
++         continue;
++      };
++      if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 200 {
++         return;
++      }
++      let id = table()
++         .and_then(|host| host.key(Field::Id))
++         .and_then(|key| args.field(key))
++         .and_then(Value::as_i32);
++      log::info!(
++         "bridge: in event {event} id {id:?} body {} bytes",
++         body.len()
++      );
++   }
++}
++
+ /// Whether an `invoke` frame starting with `head` targets `module`.
+ pub fn is_module(head: &[u8], module: Module) -> bool {
+    let Some((called, _)) = HostCall::target(head) else {
+@@ -285,6 +374,10 @@ fn forget(id: i32) {
+ /// Takes the events answering [`ask`] out of a dispatch, since
+ /// Phoenix's guest knows nothing of their ids.
+ pub fn filter(bytes: &[u8]) -> Action {
++   if phoenix_runtime::remote::enabled() {
++      log_ws_events(bytes);
++      log_inbound_events(bytes);
++   }
+    if WAITING
+       .lock()
+       .unwrap_or_else(PoisonError::into_inner)
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index 9ccb43a..37834ba 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -197,6 +197,7 @@ impl Platform for Mobile {
+          if let Err(err) = host::load() {
+             log::error!("host names: {err}");
+          }
++         discord::log_ws_numbers();
+       });
+       #[cfg(target_os = "android")]
+       phoenix_runtime::initial_plugins::start_downloads();
+diff --git a/crates/runtime/Cargo.toml b/crates/runtime/Cargo.toml
+index 7eebde0..46e8bee 100644
+--- a/crates/runtime/Cargo.toml
++++ b/crates/runtime/Cargo.toml
+@@ -30,6 +30,7 @@ libc = { workspace = true }
+ 
+ [features]
+ sqlite = [ "dep:rusqlite" ]
++spacebar = []
+ 
+ [lints]
+ workspace = true
+diff --git a/crates/runtime/src/remote.rs b/crates/runtime/src/remote.rs
+index c580de7..0c39dcd 100644
+--- a/crates/runtime/src/remote.rs
++++ b/crates/runtime/src/remote.rs
+@@ -176,11 +176,15 @@ fn shell() -> MutexGuard<'static, Shell> {
+ 
+ #[must_use]
+ pub fn enabled() -> bool {
+-   ENABLED.load(Ordering::Relaxed)
++   ENABLED.load(Ordering::Relaxed) || cfg!(feature = "spacebar")
+ }
+ 
+ /// Flips the switch without starting a listener.
+ pub fn set_flag(on: bool) {
++   // The Spacebar build keeps the shell on: the client talks to an instance
++   // nothing upstream can see, and the shell is how its redirects, host calls
++   // and UI ops get diagnosed from the phone itself.
++   let on = on || cfg!(feature = "spacebar");
+    let mut state = shell();
+    *state = match (on, &*state) {
+       (true, Shell::Off | Shell::Armed) => Shell::Armed,
+@@ -334,7 +338,9 @@ fn bind_localhost() -> std::io::Result<(TcpListener, SocketAddr)> {
+ 
+ pub fn ensure_started() {
+    let mut state = shell();
+-   if !matches!(*state, Shell::Armed) {
++   // The Spacebar build starts the shell even with no saved flag restore, so a
++   // fresh install still answers on 4242.
++   if !matches!(*state, Shell::Armed) && !cfg!(feature = "spacebar") {
+       return;
+    }
+    let (listener, addr) = match bind_localhost() {
+diff --git a/crates/runtime/src/update.rs b/crates/runtime/src/update.rs
+index 097be58..79ce484 100644
+--- a/crates/runtime/src/update.rs
++++ b/crates/runtime/src/update.rs
+@@ -302,8 +302,13 @@ pub fn outdated(min_sunbird: &str) -> bool {
+ }
+ 
+ /// Asks the site what this install lacks, and remembers it for [`found`].
+-/// `None` means up to date.
++/// `None` means up to date. This build redirects Phoenix to a Spacebar
++/// instance, so the site's loader would replace the redirect with an official
++/// build; self-updates stay off.
+ fn query() -> Result<Option<Update>, String> {
++   if cfg!(feature = "spacebar") {
++      return Ok(None);
++   }
+    let site = Site::fetch()?;
+    let loader = (site.loader.as_str() > VERSION).then_some(site.loader);
+    let updates_loader = crate::platform().is_some_and(<dyn crate::Platform>::updates_loader);
+diff --git a/crates/wire/src/lib.rs b/crates/wire/src/lib.rs
+index 312d649..0759038 100644
+--- a/crates/wire/src/lib.rs
++++ b/crates/wire/src/lib.rs
+@@ -398,6 +398,23 @@ impl HostCall {
+    }
+ }
+ 
++/// Encodes a host event frame (kind 3) with `event` in the method slot, for
++/// replies the bridge builds itself, such as a shimmed HTTP response.
++#[must_use]
++pub fn encode_host_event(module: u16, event: u16, args: &Value, body: &[u8]) -> Vec<u8> {
++   let mut args_buf = Vec::new();
++   put_value(&mut args_buf, args);
++   let mut out = Vec::with_capacity(HEADER + args_buf.len() + body.len());
++   out.extend_from_slice(&[EVENT, 0]);
++   out.extend_from_slice(&module.to_le_bytes());
++   out.extend_from_slice(&event.to_le_bytes());
++   out.extend_from_slice(&[0; 6]);
++   put_i32_len(&mut out, args_buf.len());
++   out.extend_from_slice(&args_buf);
++   out.extend_from_slice(body);
++   out
++}
++
+ /// The module, method, args and body of a host frame of `kind`. An empty args
+ /// record reads as [`Value::Null`].
+ fn host_frame(frame: &[u8], kind: u8) -> Result<(u16, u16, Value, &[u8]), DecodeError> {
+diff --git a/crates/wire/src/names.rs b/crates/wire/src/names.rs
+index ea7d7ee..a3735b6 100644
+--- a/crates/wire/src/names.rs
++++ b/crates/wire/src/names.rs
+@@ -6,6 +6,7 @@
+ #[derive(Clone, Copy)]
+ pub enum Method {
+    NetworkingRequest,
++   WebSocketOpen,
+    LinkingOpenUrl,
+    SystemOverlayToast,
+    ClipboardSetString,
+@@ -17,8 +18,9 @@ pub enum Method {
+ }
+ 
+ impl Method {
+-   pub const ALL: [Self; 9] = [
++   pub const ALL: [Self; 10] = [
+       Self::NetworkingRequest,
++      Self::WebSocketOpen,
+       Self::LinkingOpenUrl,
+       Self::SystemOverlayToast,
+       Self::ClipboardSetString,
+@@ -33,6 +35,7 @@ impl Method {
+    pub const fn name(self) -> &'static str {
+       match self {
+          Self::NetworkingRequest => "Networking.request",
++         Self::WebSocketOpen => "WebSocket.open",
+          Self::LinkingOpenUrl => "Linking.openURL",
+          Self::SystemOverlayToast => "SystemOverlay.toast",
+          Self::ClipboardSetString => "Clipboard.setString",

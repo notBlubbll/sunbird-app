@@ -1,0 +1,15 @@
+# build output
+target/
+*.apk
+*.aab
+*.zip
+
+# fetched plugin bundles and native stubs
+web/plugins/*.js
+web/plugins/*.wasm
+web/plugins/*.so
+web/plugins/index.json
+
+# local build helpers
+buildlog*.txt
+splits/
