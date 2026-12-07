@@ -31,6 +31,13 @@ Three pieces make it work:
    relationship flags, avatar-decoration SKU ids, numeric
    `mute_config.end_time`, and the nine-element `private_channels` cap.
 
+The relay also drops `user_settings_proto` from READY. Spacebar's copy does not
+carry the coachmark dismissals the client stores locally, so applying it brings
+Phoenix's "new feature" cards (Bookmarks, profile privacy) back on every
+connection. The onboarding welcome modal is skipped entirely under the
+`spacebar` feature. Outbound voice frames are filtered too: the new voice-init
+op 41 is dropped and voice-state op 4 is trimmed to the fields Spacebar accepts.
+
 The HTTP side is still `crates/runtime-desktop/src/discord.rs`: API requests go
 to `https://api.rory.server.spacebar.chat/api/v9`, CDN requests to
 `https://cdn.rory.server.spacebar.chat`. The IAT calls for the stub come from
@@ -74,10 +81,13 @@ capture from the client: they contain the account token and private data.
 
 ## Known limits
 
-- Spacebar's gateway can close with `4002` after READY; the client then
-  reconnects and resends a fresh READY.
+- Spacebar's gateway can close with `4002` after READY; the relay drops voice
+  init op 41 and trims op 4, which were the trigger on 2.0.100825.
 - Only nine private channels survive the nightly decoder. The relay keeps the
   nine with the newest `last_message_id`.
+- The Bookmarks and profile-privacy cards are Phoenix coachmarks. Dismiss each
+  once; the relay no longer lets Spacebar's READY proto reset the local
+  dismissals.
 - Voice and Go Live are not bridged by this pared-down relay.
 
 ## License

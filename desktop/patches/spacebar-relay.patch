@@ -273,10 +273,10 @@ index 727e30b..fb746a5 100644
     let ix = located::LazyIndex::new(&image);
     located::prefetch(&ix);
 diff --git a/crates/runtime-desktop/src/onboarding.rs b/crates/runtime-desktop/src/onboarding.rs
-index 660b350..d5fafd1 100644
+index 660b350..1778e63 100644
 --- a/crates/runtime-desktop/src/onboarding.rs
 +++ b/crates/runtime-desktop/src/onboarding.rs
-@@ -38,6 +38,11 @@ use crate::{
+@@ -38,25 +38,40 @@ use crate::{
  const WINDOW_WAIT: Duration = Duration::from_secs(12);
  /// How long an opened modal may take to reach a frame.
  const RENDER_WAIT: Duration = Duration::from_secs(5);
@@ -288,7 +288,21 @@ index 660b350..d5fafd1 100644
  
  static PAGE: AtomicU64 = AtomicU64::new(0);
  static ANSWERED: AtomicBool = AtomicBool::new(false);
-@@ -54,9 +59,14 @@ fn run() {
+ 
+ /// Shows the modal once Discord draws, on a thread of its own.
++#[cfg(not(feature = "spacebar"))]
+ pub fn start() {
+    let _ = thread::Builder::new()
+       .name("sunbird-onboarding".to_owned())
+       .spawn(run);
+ }
+ 
++/// The Spacebar build keeps the welcome modal out of the way.
++#[cfg(feature = "spacebar")]
++pub fn start() {}
++
+ fn run() {
+    // Without the overlay hook the macOS panel fallback draws it, and nothing
     // would ever mark the window seen. The sign-in screen draws no workspace,
     // so the window wait starts once Discord has a session.
     if modal::hooked() {
@@ -304,7 +318,7 @@ index 660b350..d5fafd1 100644
        let deadline = Instant::now() + WINDOW_WAIT;
        while !modal::window_seen() && Instant::now() < deadline {
           thread::sleep(Duration::from_millis(100));
-@@ -68,8 +78,15 @@ fn run() {
+@@ -68,8 +83,15 @@ fn run() {
        return;
     }
     modal::close_page(PAGE.load(Ordering::Acquire));
@@ -581,10 +595,10 @@ index 7f06ec7..bf57e43 100644
 +}
 diff --git a/crates/runtime-desktop/src/relay.rs b/crates/runtime-desktop/src/relay.rs
 new file mode 100644
-index 0000000..f0f6c54
+index 0000000..b9dea0d
 --- /dev/null
 +++ b/crates/runtime-desktop/src/relay.rs
-@@ -0,0 +1,355 @@
+@@ -0,0 +1,400 @@
 +//! The gateway relay. Phoenix has one gateway URL for every account, so it
 +//! points at this local socket, which connects to the Spacebar instance and
 +//! reads its gateway uncompressed so READY can be fixed up for Phoenix.
@@ -762,7 +776,9 @@ index 0000000..f0f6c54
 +      },
 +   };
 +   for message in pending {
-+      socket.send(&trimmed(message))?;
++      if let Some(message) = trimmed(message) {
++         socket.send(&message)?;
++      }
 +   }
 +   let mut sent = 0usize;
 +   let down = {
@@ -789,7 +805,9 @@ index 0000000..f0f6c54
 +                  );
 +               }
 +            }
-+            if let Err(err) = socket.send(&trimmed(message)) {
++            if let Some(message) = trimmed(message)
++               && let Err(err) = socket.send(&message)
++            {
 +               log::warn!("relay: send upstream: {err}");
 +               break;
 +            }
@@ -915,12 +933,53 @@ index 0000000..f0f6c54
 +   }
 +}
 +
-+/// A Spacebar-safe copy of a text frame from Phoenix.
-+fn trimmed(message: Message) -> Message {
++/// A Spacebar-safe copy of a text frame from Phoenix. Frames Spacebar's schema
++/// does not know are dropped: 41 is the new voice-init op, and 4's
++/// `preferred_regions` field is rejected.
++fn trimmed(message: Message) -> Option<Message> {
 +   match message {
-+      Message::Text(bytes) => Message::Text(sanitise::sanitise(&bytes, true).unwrap_or(bytes)),
-+      other => other,
++      Message::Text(bytes) => {
++         match op_of(&bytes) {
++            Some(41) => {
++               log::info!("relay: dropping voice-init op 41 for Spacebar");
++               return None;
++            },
++            Some(4) => {
++               if let Some(trimmed) = voice(&bytes) {
++                  return Some(Message::Text(trimmed));
++               }
++            },
++            _ => {},
++         }
++         Some(Message::Text(
++            sanitise::sanitise(&bytes, true).unwrap_or(bytes),
++         ))
++      },
++      other => Some(other),
 +   }
++}
++
++fn op_of(bytes: &[u8]) -> Option<u8> {
++   let value = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
++   u8::try_from(value.get("op")?.as_u64()?).ok()
++}
++
++fn voice(bytes: &[u8]) -> Option<Vec<u8>> {
++   let mut value = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
++   let data = value.get_mut("d")?.as_object_mut()?;
++   data.retain(|key, _| {
++      matches!(
++         key.as_str(),
++         "guild_id"
++            | "channel_id"
++            | "self_mute"
++            | "self_deaf"
++            | "self_video"
++            | "self_stream"
++            | "request_to_speak_timestamp"
++      )
++   });
++   serde_json::to_vec(&value).ok()
 +}
 +
 +/// The query without its compression, so the relay can read and fix what
@@ -942,10 +1001,10 @@ index 0000000..f0f6c54
 +}
 diff --git a/crates/runtime-desktop/src/relay/sanitise.rs b/crates/runtime-desktop/src/relay/sanitise.rs
 new file mode 100644
-index 0000000..f1e102e
+index 0000000..2e5157a
 --- /dev/null
 +++ b/crates/runtime-desktop/src/relay/sanitise.rs
-@@ -0,0 +1,382 @@
+@@ -0,0 +1,389 @@
 +//! Trims identify (op 2) and presence (op 3) payloads to what Spacebar's
 +//! schemas accept. Stricter servers such as Harmony close the gateway on any
 +//! key Discord added after them, and Phoenix sends plenty.
@@ -1304,6 +1363,13 @@ index 0000000..f1e102e
 +   let mut payload = serde_json::from_slice::<Payload>(frame).ok()?;
 +   match payload.rest.get("t").and_then(Value::as_str) {
 +      Some("READY") => {
++         // Spacebar's settings proto does not carry the coachmark dismissals
++         // the client writes locally, so applying it brings the "new feature"
++         // notices back on every connection.
++         if let Some(data) = payload.d.as_object_mut() {
++            data.remove("user_settings_proto");
++            data.remove("user_settings_proto_json");
++         }
 +         each(&mut payload.d, "guilds", |value| {
 +            guild(value);
 +            true
