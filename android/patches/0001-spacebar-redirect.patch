@@ -1,5 +1,5 @@
 diff --git a/crates/loader/Cargo.toml b/crates/loader/Cargo.toml
-index 27fa8fe..c3a25a7 100644
+index 27fa8fe..d08d276 100644
 --- a/crates/loader/Cargo.toml
 +++ b/crates/loader/Cargo.toml
 @@ -25,10 +25,14 @@ zip          = { workspace = true }
@@ -13,7 +13,7 @@ index 27fa8fe..c3a25a7 100644
  phoenix-runtime-desktop = { workspace = true }
  
 +[features]
-+spacebar = [ "phoenix-runtime/spacebar", "phoenix-runtime-mobile/spacebar" ]
++spacebar = [ "phoenix-runtime/spacebar", "phoenix-runtime-mobile/spacebar", "phoenix-runtime-desktop/spacebar" ]
 +shims = [ "phoenix-runtime-mobile/shims" ]
 +
  [lints]
@@ -88,7 +88,7 @@ index 60f0e10..da1591d 100644
  
  /// A guest-to-host UI batch without its 4 zero bytes, and the lock to hold
 diff --git a/crates/runtime-mobile/src/discord.rs b/crates/runtime-mobile/src/discord.rs
-index 7a607b8..c62abba 100644
+index 7a607b8..eac531d 100644
 --- a/crates/runtime-mobile/src/discord.rs
 +++ b/crates/runtime-mobile/src/discord.rs
 @@ -16,8 +16,10 @@ use std::{
@@ -110,7 +110,7 @@ index 7a607b8..c62abba 100644
  };
  use serde::Deserialize;
  
-@@ -109,6 +112,326 @@ impl Numbers {
+@@ -109,6 +112,332 @@ impl Numbers {
  /// Far above the counter Phoenix numbers its own requests with.
  const FIRST_ID: i32 = 0x5000_0000;
  
@@ -171,6 +171,12 @@ index 7a607b8..c62abba 100644
 +   }
 +   if url.starts_with("wss://gateway.discord.gg") {
 +      return Some(SPACEBAR_GATEWAY.to_owned());
++   }
++   // Spacebar has no remote-auth (QR) endpoint. Point the QR websocket at an
++   // invalid host so Phoenix falls back to the password form instead of
++   // holding a socket to Discord.
++   if url.starts_with("wss://remote-auth-gateway.discord.gg") {
++      return Some("wss://remote-auth.invalid/".to_owned());
 +   }
 +   None
 +}
@@ -437,7 +443,7 @@ index 7a607b8..c62abba 100644
  /// A plugin waiting for the user to authorize `client_id` in Phoenix's
  /// authorize screen, and Phoenix's request id once it sends the authorization.
  struct Authorizing {
-@@ -197,10 +520,39 @@ pub fn intercept_call(frame: &[u8]) -> Action {
+@@ -197,10 +526,39 @@ pub fn intercept_call(frame: &[u8]) -> Action {
     ) else {
        return Action::Pass;
     };
@@ -478,7 +484,7 @@ index 7a607b8..c62abba 100644
        RequestAction::Pass => Action::Pass,
        RequestAction::Drop => Action::Drop,
        RequestAction::Replace(body) => {
-@@ -256,6 +608,23 @@ pub fn filter(bytes: &[u8]) -> Action {
+@@ -256,6 +614,23 @@ pub fn filter(bytes: &[u8]) -> Action {
     let Some(keys) = Numbers::get() else {
        return Action::Pass;
     };
