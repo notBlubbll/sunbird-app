@@ -1,4 +1,4 @@
-# Desktop (Windows)
+﻿# Desktop (Windows)
 
 Windows build of Sunbird that points Phoenix at a Spacebar instance. The
 current target is the nightly Phoenix build **2.0.100825** (package
@@ -96,3 +96,4 @@ capture from the client: they contain the account token and private data.
 ## License
 
 EUPL-1.2, matching Sunbird.
+
