@@ -1,10 +1,10 @@
 @echo off
-title Sunbird - Phoenix Desktop (Spacebar build)
-REM Patches Discord.exe with the phoenix.dll entry-point stub if needed
-REM (survives Discord updates - just run this again), then starts the client.
-REM Debug shell on http://127.0.0.1:4242
+title Sunbird - Phoenix Desktop (Spacebar relay)
+REM Patches the nightly exe with the entry stub and starts it with phoenix.dll.
+REM Pass the app directory as the first argument; defaults to
+REM %LOCALAPPDATA%\DiscordPhoenix\app.
 cd /d "%~dp0"
-python launch.py
+python launch.py %*
 echo.
-echo If the client did not open, read the message above and send it.
+echo If the client did not open, read the message above.
 pause

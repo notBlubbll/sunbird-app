@@ -1,0 +1,2622 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 6fffeef..0da3a28 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -635,6 +635,8 @@ version = "1.1.11"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
+ dependencies = [
++ "crc32fast",
++ "miniz_oxide",
+  "zlib-rs",
+ ]
+ 
+@@ -1046,6 +1048,16 @@ version = "0.2.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
+ 
++[[package]]
++name = "miniz_oxide"
++version = "0.9.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
++dependencies = [
++ "adler2",
++ "simd-adler32",
++]
++
+ [[package]]
+ name = "misstep"
+ version = "0.4.1"
+@@ -1218,6 +1230,7 @@ version = "0.7.1"
+ dependencies = [
+  "brotli-decompressor",
+  "crc32fast",
++ "flate2",
+  "libc",
+  "log",
+  "phoenix-hook",
+@@ -1733,6 +1746,12 @@ dependencies = [
+  "phoenix-sigs",
+ ]
+ 
++[[package]]
++name = "simd-adler32"
++version = "0.3.10"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
++
+ [[package]]
+ name = "simdutf8"
+ version = "0.1.5"
+diff --git a/crates/loader/Cargo.toml b/crates/loader/Cargo.toml
+index 27fa8fe..495efdd 100644
+--- a/crates/loader/Cargo.toml
++++ b/crates/loader/Cargo.toml
+@@ -30,5 +30,8 @@ phoenix-runtime-mobile = { workspace = true }
+ [target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
+ phoenix-runtime-desktop = { workspace = true }
+ 
++[features]
++spacebar = [ "phoenix-runtime/spacebar", "phoenix-runtime-desktop/spacebar" ]
++
+ [lints]
+ workspace = true
+diff --git a/crates/loader/src/lib.rs b/crates/loader/src/lib.rs
+index 77a8376..ad01597 100644
+--- a/crates/loader/src/lib.rs
++++ b/crates/loader/src/lib.rs
+@@ -26,6 +26,15 @@ use phoenix_runtime::{
+    console::Tee,
+ };
+ 
++#[cfg(windows)]
++use std::{
++   ffi::c_void,
++   sync::atomic::{
++      AtomicBool,
++      Ordering,
++   },
++};
++
+ #[cfg(unix)]
+ #[used]
+ #[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = ".init_array"))]
+@@ -35,6 +44,12 @@ use phoenix_runtime::{
+ )]
+ static CONSTRUCTOR: extern "C" fn() = init;
+ 
++/// The one symbol the Spacebar build's host imports, so the OS loads this DLL
++/// at startup without a launcher. Never called.
++#[cfg(windows)]
++#[unsafe(no_mangle)]
++pub extern "system" fn sunbird_imported() {}
++
+ /// # Safety
+ ///
+ /// Only the Windows loader calls this, under its loader lock.
+@@ -56,16 +71,43 @@ pub unsafe extern "system" fn DllMain(
+          thread: *mut std::ffi::c_void,
+          data: usize,
+       ) -> u32;
++      fn CreateThread(
++         attributes: *const c_void,
++         stack_size: usize,
++         start: unsafe extern "system" fn(*mut c_void) -> u32,
++         parameter: *mut c_void,
++         flags: u32,
++         id: *mut u32,
++      ) -> *mut c_void;
+    }
+ 
+    // Indexing joins threads, which block on the loader lock DllMain holds
+    // until it returns. The injector loads this library from an APC on
+    // Discord's suspended main thread, so an APC queued here runs right after
+    // LoadLibraryW returns, still before Discord's entry point.
+-   unsafe extern "system" fn hook(_: usize) {
++   static HOOK_CLAIMED: AtomicBool = AtomicBool::new(false);
++
++   fn claim_hook() {
++      if HOOK_CLAIMED.swap(true, Ordering::Relaxed) {
++         return;
++      }
+       desktop();
+    }
+ 
++   unsafe extern "system" fn hook(_: usize) {
++      claim_hook();
++   }
++
++   // Some machines never enter an alertable wait early enough for the queued
++   // APC (the launcher path depends on one), so the Spacebar build also starts
++   // a plain thread that claims the hook once the loader lock drops. Both
++   // paths call the same guarded entry.
++   #[cfg(feature = "spacebar")]
++   unsafe extern "system" fn hook_thread(_: *mut c_void) -> u32 {
++      claim_hook();
++      0
++   }
++
+    if reason == DLL_PROCESS_ATTACH {
+       // SAFETY: `module` is the HINSTANCE handed to DllMain.
+       unsafe { DisableThreadLibraryCalls(module) };
+@@ -78,6 +120,20 @@ pub unsafe extern "system" fn DllMain(
+             std::io::Error::last_os_error()
+          );
+       }
++      #[cfg(feature = "spacebar")]
++      // SAFETY: `hook_thread` lives as long as the process, and a thread
++      // started here begins once the loader lock drops.
++      unsafe {
++         let mut id = 0u32;
++         let _thread = CreateThread(
++            core::ptr::null(),
++            0,
++            hook_thread,
++            core::ptr::null_mut(),
++            0,
++            &mut id,
++         );
++      }
+    }
+    1
+ }
+@@ -110,6 +166,14 @@ extern "C" fn init() {
+ /// phoenix on a thread.
+ #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+ fn desktop() {
++   // The Spacebar build leaves a marker here, so whether the hooks ran can be
++   // checked without depending on where stderr goes.
++   #[cfg(feature = "spacebar")]
++   if let Some(dir) = std::env::var_os("TEMP") {
++      let marker =
++         std::path::PathBuf::from(dir).join(format!("sunbird-hook-{}.txt", std::process::id()));
++      let _ = std::fs::write(marker, "desktop() entered");
++   }
+    logging();
+    #[cfg(windows)]
+    windows::name_timezone();
+diff --git a/crates/runtime-desktop/Cargo.toml b/crates/runtime-desktop/Cargo.toml
+index ca3a2c6..ddbdcd8 100644
+--- a/crates/runtime-desktop/Cargo.toml
++++ b/crates/runtime-desktop/Cargo.toml
+@@ -1,4 +1,4 @@
+-[package]
++﻿[package]
+ name              = "phoenix-runtime-desktop"
+ description       = "phoenix on Desktop Phoenix: GPUI settings and accessories, the HTTP transport hooks and the tray"
+ edition.workspace = true
+@@ -18,6 +18,7 @@ serde              = { workspace = true }
+ serde_json         = { workspace = true }
+ 
+ [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
++flate2 = "1"
+ brotli-decompressor = "5"
+ sha2                = { default-features = false, version = "0.11" }
+ tar                 = { default-features = false, version = "0.4" }
+@@ -25,5 +26,9 @@ tar                 = { default-features = false, version = "0.4" }
+ [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+ libc = { workspace = true }
+ 
++[features]
++spacebar = []
++
+ [lints]
+ workspace = true
++
+diff --git a/crates/runtime-desktop/src/discord.rs b/crates/runtime-desktop/src/discord.rs
+index 4bc09d3..573ad03 100644
+--- a/crates/runtime-desktop/src/discord.rs
++++ b/crates/runtime-desktop/src/discord.rs
+@@ -690,6 +690,26 @@ unsafe fn send_detour(self_ptr: *const c_void, req: *mut c_void) -> RawPinnedFut
+    let installed = INSTALLED
+       .get()
+       .expect("send_detour only runs after INSTALLED is set");
++   #[cfg(feature = "spacebar")]
++   if !req.is_null()
++      && let Ok(Some(new_url)) = panic::catch_unwind(AssertUnwindSafe(|| {
++         // SAFETY: `req` is a live request laid out as `installed.request`.
++         let req_ref = unsafe { HostRequest::at(req, installed.request) };
++         // SAFETY: reading the live `url` field.
++         let url = unsafe { read_str(req_ref.url) }.unwrap_or_default();
++         crate::spacebar::redirect(url).map(|new| {
++            let raw = host_vec(new.as_ptr(), new.len());
++            // SAFETY: `req` is live and `raw` is a fresh host-owned `Vec`.
++            // The old URL buffer is intentionally leaked: it is a few dozen
++            // bytes per redirected request and freeing it through an allocator
++            // whose exact (size, align) convention is unknown risks the heap.
++            *req_ref.url = raw;
++            new
++         })
++      }))
++   {
++      log::info!("spacebar: {new_url}");
++   }
+    let observed = if req.is_null() {
+       None
+    } else {
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 727e30b..fb746a5 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -61,6 +61,10 @@ mod os;
+ mod reactions;
+ mod ready;
+ mod recovery;
++#[cfg(windows)]
++mod relay;
++#[cfg(feature = "spacebar")]
++mod spacebar;
+ #[cfg(any(x86_desktop, target_os = "macos"))]
+ mod redraw;
+ #[cfg(windows)]
+@@ -372,6 +376,21 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+ 
+    phoenix_runtime::set_platform(&Desktop);
+    let image = phoenix_runtime::target()?;
++   #[cfg(windows)]
++   relay::start();
++   // Before anything slow: the client builds its endpoint config a few seconds
++   // after start, so the gateway URL rewrite has to land first. The rip-relative
++   // scan over .text can take seconds, so a panic in it must not kill the
++   // client's startup thread.
++   #[cfg(feature = "spacebar")]
++   {
++      let rewrite = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++         spacebar::rewrite_gateway_url(&image)
++      }));
++      if let Ok(Err(err)) = rewrite {
++         log::warn!("spacebar: gateway URL left on Discord: {err}");
++      }
++   }
+    located::load(&image, home);
+    let ix = located::LazyIndex::new(&image);
+    located::prefetch(&ix);
+diff --git a/crates/runtime-desktop/src/onboarding.rs b/crates/runtime-desktop/src/onboarding.rs
+index 660b350..d5fafd1 100644
+--- a/crates/runtime-desktop/src/onboarding.rs
++++ b/crates/runtime-desktop/src/onboarding.rs
+@@ -38,6 +38,11 @@ use crate::{
+ const WINDOW_WAIT: Duration = Duration::from_secs(12);
+ /// How long an opened modal may take to reach a frame.
+ const RENDER_WAIT: Duration = Duration::from_secs(5);
++/// How long to wait for a session before skipping onboarding entirely. The
++/// sign-in screen draws no workspace, so nothing could render the modal there,
++/// and reporting a failure for it sends the user hunting an update that does
++/// not exist.
++const SESSION_WAIT: Duration = Duration::from_secs(20);
+ 
+ static PAGE: AtomicU64 = AtomicU64::new(0);
+ static ANSWERED: AtomicBool = AtomicBool::new(false);
+@@ -54,9 +59,14 @@ fn run() {
+    // would ever mark the window seen. The sign-in screen draws no workspace,
+    // so the window wait starts once Discord has a session.
+    if modal::hooked() {
+-      while !discord::signed_in() {
++      let deadline = Instant::now() + SESSION_WAIT;
++      while !discord::signed_in() && Instant::now() < deadline {
+          thread::sleep(Duration::from_millis(250));
+       }
++      if !discord::signed_in() {
++         log::info!("onboarding: no session, waiting for the next start");
++         return;
++      }
+       let deadline = Instant::now() + WINDOW_WAIT;
+       while !modal::window_seen() && Instant::now() < deadline {
+          thread::sleep(Duration::from_millis(100));
+@@ -68,8 +78,15 @@ fn run() {
+       return;
+    }
+    modal::close_page(PAGE.load(Ordering::Acquire));
+-   crate::health::critical("modal", Err("hook installed but did not render".to_owned()));
+-   crate::recovery::start();
++   // In the spacebar build the READY decode can fail while the hooks are
++   // healthy; skip the recovery dialog so it doesn't obscure the login screen.
++   #[cfg(not(feature = "spacebar"))]
++   {
++      crate::health::critical("modal", Err("hook installed but did not render".to_owned()));
++      crate::recovery::start();
++   }
++   #[cfg(feature = "spacebar")]
++   log::info!("onboarding: modal didn't render (spacebar build, skipping recovery dialog)");
+ }
+ 
+ fn open() {
+diff --git a/crates/runtime-desktop/src/ready.rs b/crates/runtime-desktop/src/ready.rs
+index 7f06ec7..bf57e43 100644
+--- a/crates/runtime-desktop/src/ready.rs
++++ b/crates/runtime-desktop/src/ready.rs
+@@ -1,4 +1,4 @@
+-//! `READY`, which Phoenix's session parses itself and never passes through the
++﻿//! `READY`, which Phoenix's session parses itself and never passes through the
+ //! registry. Plugin hooks rewrite its JSON where the session's handler first
+ //! reads it from the gateway frame, as Android does from the host's `@ws`
+ //! events.
+@@ -18,9 +18,37 @@ use std::{
+    },
+ };
+ 
++#[cfg(feature = "spacebar")]
++use std::{
++   panic::{
++      self,
++      AssertUnwindSafe,
++   },
++   sync::atomic::{
++      AtomicUsize,
++      Ordering,
++   },
++};
++#[cfg(feature = "spacebar")]
++use crate::os::{
++   DesktopOs,
++   Os,
++};
++
+ use phoenix_hook::image::Image;
+ use phoenix_runtime::gateway;
+-use phoenix_sigs::locate::ready;
++use phoenix_sigs::locate::ready::{
++   self,
++   ReadySession,
++};
++
++/// The session's READY payload handler, `fn(out, payload) -> out`.
++#[cfg(feature = "spacebar")]
++type SessionFn = unsafe extern "C" fn(*mut u8, *mut u8) -> *mut u8;
++
++/// The shared `Ready` parse, `fn(out, &mut SliceRead) -> out`.
++#[cfg(feature = "spacebar")]
++type ParseFn = unsafe extern "C" fn(*mut u8, *mut u8) -> *mut u8;
+ 
+ /// The session's READY handler, a future's poll `fn(out, self, cx) -> out`.
+ type HandlerFn = unsafe extern "C" fn(*mut u8, usize, usize, usize) -> *mut u8;
+@@ -39,6 +67,12 @@ const ENDS: usize = 64;
+ 
+ static HANDLER: OnceLock<HandlerFn> = OnceLock::new();
+ static SOURCE: OnceLock<SourceFn> = OnceLock::new();
++#[cfg(feature = "spacebar")]
++static PARSE: OnceLock<ParseFn> = OnceLock::new();
++#[cfg(feature = "spacebar")]
++static PARSE_CALLS: AtomicUsize = AtomicUsize::new(0);
++#[cfg(feature = "spacebar")]
++static SESSION: OnceLock<(SessionFn, ReadySession)> = OnceLock::new();
+ /// The last rewritten READYs, newest last.
+ static REWRITTEN: Mutex<Vec<Rewrite>> = Mutex::new(Vec::new());
+ /// The last READY text plugin hooks saw, so the handler's later reads of the
+@@ -84,6 +118,55 @@ struct Rewrite {
+ /// READY through from [`crate::prepare`], once the registry is read and before
+ /// Discord's threads run.
+ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   // The state reducer decodes READY from the gateway payload itself, not
++   // through the frame text this file rewrites, so patch the shared decoder's
++   // input as well.
++   #[cfg(feature = "spacebar")]
++   if let Some(handler) = gateway::original_handler("READY")
++      && let Ok(parse) = ready::ready_parse(ix, handler)
++   {
++      if let Some(original) = unsafe {
++         crate::hook_sret::<ParseFn>(
++            image,
++            parse.start,
++            parse_ready as *const () as usize,
++            "ready parse",
++         )
++      } {
++         let _ = PARSE.set(original);
++         log::info!("ready: hooked the parse @ {:#x}", parse.start);
++      } else {
++         log::warn!("ready: could not hook the parse @ {:#x}", parse.start);
++      }
++   }
++   #[cfg(feature = "spacebar")]
++   if let Some(handler) = gateway::original_handler("READY")
++      && let Ok(parse) = ready::ready_parse(ix, handler)
++   {
++      match ready::ready_session(ix, &parse) {
++         Ok(session) => {
++            if let Some(original) = unsafe {
++               crate::hook_sret::<SessionFn>(
++                  image,
++                  session.func,
++                  session_ready as *const () as usize,
++                  "ready session",
++               )
++            } {
++               let _ = SESSION.set((original, session));
++               log::info!(
++                  "ready: hooked the session @ {:#x} (kind +{:#x}, raw +{:#x})",
++                  session.func,
++                  session.kind,
++                  session.raw
++               );
++            } else {
++               log::warn!("ready: could not hook the session @ {:#x}", session.func);
++            }
++         },
++         Err(err) => log::warn!("ready: {err}"),
++      }
++   }
+    let found = crate::located::get("ready::ready_source", || {
+       let handler = gateway::original_handler("READY").ok_or("no READY handler")?;
+       let parse = ready::ready_parse(ix, handler)?;
+@@ -148,7 +231,13 @@ fn swapped(ptr: *const u8, len: usize) -> Option<(*const u8, usize)> {
+ /// every later read of its frame.
+ fn rewrite(ptr: *const u8, len: usize) -> Option<(*const u8, usize)> {
+    let event = gateway::event("READY")?;
+-   if ptr.is_null() || !gateway::listened(event) {
++   if ptr.is_null() {
++      return None;
++   }
++   // The Spacebar fill has to run even with no plugin listener, since it is
++   // what the decoder needs.
++   #[cfg(not(feature = "spacebar"))]
++   if !gateway::listened(event) {
+       return None;
+    }
+    // SAFETY: Phoenix's accessor just returned this text from a live frame.
+@@ -165,7 +254,11 @@ fn rewrite(ptr: *const u8, len: usize) -> Option<(*const u8, usize)> {
+       log::warn!("ready: READY of {} KB passes unhooked", len / 1024);
+       return None;
+    }
+-   let json = gateway::intercept(event, std::str::from_utf8(bytes).ok()?)?;
++   let source = std::str::from_utf8(bytes).ok()?;
++   #[cfg(feature = "spacebar")]
++   let json = gateway::intercept(event, source).or_else(|| gateway::spacebar_fill_ready(source))?;
++   #[cfg(not(feature = "spacebar"))]
++   let json = gateway::intercept(event, source)?;
+    log::info!("ready: READY rewritten ({} KB)", len / 1024);
+    let at = (json.as_ptr(), json.len());
+    let mut kept = REWRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
+@@ -198,3 +291,110 @@ unsafe fn source_text(frame: *const u8) -> (*const u8, usize) {
+       .or_else(|| IN_HANDLER.get().then(|| rewrite(ptr, len)).flatten())
+       .unwrap_or((ptr, len))
+ }
++
++/// Patches the shared `Ready` decode input in place, for whichever buffer the
++/// session or the state reducer hands the parser.
++///
++/// # Safety
++///
++/// Detour of the located `Ready` parse; `read` is serde's `SliceRead`, whose
++/// first two words are the input slice's pointer and length.
++#[cfg(feature = "spacebar")]
++extern "C" fn parse_ready(out: *mut u8, read: *mut u8) -> *mut u8 {
++   let original = *PARSE.wait();
++   let _ = panic::catch_unwind(AssertUnwindSafe(|| {
++      if read.is_null() {
++         return;
++      }
++      // SAFETY: serde_json's SliceRead starts with `&[u8]` (pointer, length).
++      let (ptr, len) = unsafe {
++         let words = read.cast::<u64>();
++         (
++            words.read_unaligned() as usize,
++            words.add(1).read_unaligned() as usize,
++         )
++      };
++      if ptr == 0 || !(2..=TEXT_MAX).contains(&len) {
++         return;
++      }
++      // A fault-free look at both ends before touching the buffer: another
++      // caller of the parse may hand it a reader with a different layout.
++      let (Some(head), Some(tail)) = (Os::read_memory(ptr, 1), Os::read_memory(ptr + len - 1, 1))
++      else {
++         return;
++      };
++      if head[0] != b'{' || !matches!(tail[0], b'}' | b']' | b' ' | b'\n' | b'\r' | b'\t') {
++         return;
++      }
++      let calls = PARSE_CALLS.fetch_add(1, Ordering::Relaxed);
++      // SAFETY: the reader borrows a live slice for this call.
++      let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
++      let Ok(text) = std::str::from_utf8(bytes) else {
++         return;
++      };
++      if calls < 8 {
++         log::info!("ready: parse #{calls} {len} bytes");
++      }
++      if let Some(fixed) = gateway::spacebar_fill_ready(text)
++         && fixed.len() == len
++      {
++         // SAFETY: the reader holds a mutable borrow of the same text.
++         unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, len) }
++            .copy_from_slice(fixed.as_bytes());
++         log::info!("ready: parse READY patched in-place ({} KB)", len / 1024);
++      }
++   }));
++   // SAFETY: the trampoline runs the original parse on Phoenix's reader.
++   unsafe { original(out, read) }
++}
++
++/// Patches the state reducer's own copy of the READY text, which it reads from
++/// the gateway payload rather than through the session's frame accessor.
++///
++/// # Safety
++///
++/// Detour of the located READY payload handler; `payload` is the live payload
++/// whose raw text sits at the located offsets.
++#[cfg(feature = "spacebar")]
++extern "C" fn session_ready(out: *mut u8, payload: *mut u8) -> *mut u8 {
++   let (original, session) = SESSION.wait();
++   let _ = panic::catch_unwind(AssertUnwindSafe(|| {
++      if payload.is_null() {
++         return;
++      }
++      // SAFETY: the payload borrows the raw text at the located offsets.
++      let ptr = unsafe { usize::from_ne_bytes(payload.add(session.raw).cast::<[u8; 8]>().read()) };
++      let len = unsafe {
++         usize::from_ne_bytes(
++            payload
++               .add(session.raw_len)
++               .cast::<[u8; 8]>()
++               .read(),
++         )
++      };
++      if ptr == 0 || !(2..=TEXT_MAX).contains(&len) {
++         return;
++      }
++      let (Some(head), Some(tail)) = (Os::read_memory(ptr, 1), Os::read_memory(ptr + len - 1, 1))
++      else {
++         return;
++      };
++      if head[0] != b'{' || !matches!(tail[0], b'}' | b']' | b' ' | b'\n' | b'\r' | b'\t') {
++         return;
++      }
++      let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
++      let Ok(text) = std::str::from_utf8(bytes) else {
++         return;
++      };
++      if let Some(fixed) = gateway::spacebar_fill_ready(text)
++         && fixed.len() == len
++      {
++         // SAFETY: the payload owns the text for the handler's call.
++         unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, len) }
++            .copy_from_slice(fixed.as_bytes());
++         log::info!("ready: session READY patched in-place ({} KB)", len / 1024);
++      }
++   }));
++   // SAFETY: the trampoline runs the original handler with Phoenix's payload.
++   unsafe { original(out, payload) }
++}
+diff --git a/crates/runtime-desktop/src/relay.rs b/crates/runtime-desktop/src/relay.rs
+new file mode 100644
+index 0000000..f0f6c54
+--- /dev/null
++++ b/crates/runtime-desktop/src/relay.rs
+@@ -0,0 +1,355 @@
++//! The gateway relay. Phoenix has one gateway URL for every account, so it
++//! points at this local socket, which connects to the Spacebar instance and
++//! reads its gateway uncompressed so READY can be fixed up for Phoenix.
++//!
++//! This is the relay half of the change-endpoint fork, pared down to one
++//! server: identify and presence payloads are trimmed to Spacebar's schema,
++//! and dispatches are sanitised before Phoenix sees them.
++
++mod sanitise;
++#[cfg(windows)]
++mod upstream;
++mod wire;
++
++use std::{
++   io::{self, BufRead, BufReader, Write},
++   net::{Shutdown, TcpListener, TcpStream},
++   sync::{Arc, Mutex, OnceLock, PoisonError},
++   thread,
++};
++
++use flate2::{Decompress, FlushDecompress};
++use upstream::Socket;
++use wire::Message;
++
++/// The Spacebar instance every relayed connection goes to.
++const SPACEBAR_GATEWAY: &str = "wss://gateway.rory.server.spacebar.chat";
++/// The fixed local port the patched endpoint constant points at.
++const PORT: u16 = 8099;
++
++static GATEWAY: OnceLock<Option<String>> = OnceLock::new();
++
++/// Headers passed on to the server. Origin stays behind: Discord's gateway
++/// refuses any.
++const FORWARDED: [&str; 2] = ["user-agent", "accept-language"];
++const FALLBACK_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DiscordPhoenix";
++
++/// Starts the relay listener, if it is not already running.
++pub fn start() {
++   let _ = gateway();
++}
++
++/// The relay's `ws://` URL, started on first use.
++pub fn gateway() -> Option<String> {
++   GATEWAY
++      .get_or_init(|| {
++         let listener = TcpListener::bind(("127.0.0.1", PORT))
++            .map_err(|err| log::error!("relay: cannot listen: {err}"))
++            .ok()?;
++         thread::Builder::new()
++            .name("sunbird-relay".to_owned())
++            .spawn(move || {
++               for stream in listener.incoming().flatten() {
++                  let spawned = thread::Builder::new()
++                     .name("sunbird-relay-conn".to_owned())
++                     .spawn(move || {
++                        if let Err(err) = relay(stream) {
++                           log::warn!("relay: {err}");
++                        }
++                     });
++                  if let Err(err) = spawned {
++                     log::warn!("relay: {err}");
++                  }
++               }
++            })
++            .map_err(|err| log::error!("relay: {err}"))
++            .ok()?;
++         log::info!("relay: gateway relay on 127.0.0.1:{PORT}");
++         Some(format!("ws://127.0.0.1:{PORT}/g"))
++      })
++      .clone()
++}
++
++struct Upgrade {
++   path: String,
++   query: String,
++   headers: Vec<(String, String)>,
++}
++
++fn handshake(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>) -> io::Result<Upgrade> {
++   let mut line = String::new();
++   reader.read_line(&mut line)?;
++   let target = line.split(' ').nth(1).unwrap_or("/");
++   let query = target.find('?').map_or("", |at| &target[at..]).to_owned();
++   let path = target.split('?').next().unwrap_or(target).to_owned();
++   let mut key = None;
++   let mut headers = Vec::new();
++   loop {
++      line.clear();
++      if reader.read_line(&mut line)? == 0 {
++         return Err(io::ErrorKind::UnexpectedEof.into());
++      }
++      let header = line.trim_end();
++      if header.is_empty() {
++         break;
++      }
++      let Some((name, value)) = header.split_once(':') else {
++         continue;
++      };
++      let name = name.trim().to_ascii_lowercase();
++      let value = value.trim().to_owned();
++      if name == "sec-websocket-key" {
++         key = Some(value);
++      } else if FORWARDED.contains(&name.as_str()) {
++         headers.push((name, value));
++      }
++   }
++   let key =
++      key.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "not a websocket upgrade"))?;
++   if !headers.iter().any(|(name, _)| name == "user-agent") {
++      headers.push(("user-agent".to_owned(), FALLBACK_AGENT.to_owned()));
++   }
++   write!(
++      stream,
++      "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
++      wire::accept_key(&key)
++   )?;
++   Ok(Upgrade {
++      path,
++      query,
++      headers,
++   })
++}
++
++/// The token of an identify (op 2) or resume (op 6). Never logged.
++fn session_token(message: &Message) -> Option<String> {
++   #[derive(serde::Deserialize)]
++   struct Payload {
++      op: u8,
++      d: Option<Data>,
++   }
++   #[derive(serde::Deserialize)]
++   struct Data {
++      token: Option<String>,
++   }
++   let (Message::Text(bytes) | Message::Binary(bytes)) = message else {
++      return None;
++   };
++   let payload = serde_json::from_slice::<Payload>(bytes).ok()?;
++   matches!(payload.op, 2 | 6).then(|| payload.d.and_then(|data| data.token).unwrap_or_default())
++}
++
++type Writer = Arc<Mutex<TcpStream>>;
++
++fn relay(mut stream: TcpStream) -> io::Result<()> {
++   stream.set_nodelay(true)?;
++   let mut reader = BufReader::new(stream.try_clone()?);
++   let upgrade = handshake(&mut stream, &mut reader)?;
++   let writer: Writer = Arc::new(Mutex::new(stream));
++   log::info!(
++      "relay: client connected path={} query={}",
++      upgrade.path,
++      upgrade.query
++   );
++   let mut pending = Vec::new();
++   loop {
++      let message = wire::read_message(&mut reader, &writer)?;
++      if matches!(message, Message::Close(..)) {
++         return Ok(());
++      }
++      let identified = session_token(&message).is_some();
++      pending.push(message);
++      if identified {
++         log::info!("relay: identify seen, connecting upstream");
++         break;
++      }
++   }
++   let query = uncompressed(&upgrade.query);
++   let url = format!("{}/{}", SPACEBAR_GATEWAY.trim_end_matches('/'), query);
++   log::info!("relay: relaying to {}", host_of(SPACEBAR_GATEWAY));
++   let socket = match Socket::connect(&url, &upgrade.headers) {
++      Ok(socket) => Arc::new(socket),
++      Err(err) => {
++         wire::close(&writer, 4000, b"relay failed");
++         return Err(err);
++      },
++   };
++   for message in pending {
++      socket.send(&trimmed(message))?;
++   }
++   let mut sent = 0usize;
++   let down = {
++      let socket = socket.clone();
++      let writer = writer.clone();
++      thread::Builder::new()
++         .name("sunbird-relay-down".to_owned())
++         .spawn(move || pump_down(&socket, &writer))?
++   };
++   loop {
++      match wire::read_message(&mut reader, &writer) {
++         Ok(Message::Close(code, reason)) => {
++            socket.shutdown(code, &reason);
++            break;
++         },
++         Ok(message) => {
++            if sent < 12 {
++               sent += 1;
++               if let Message::Text(bytes) = &message {
++                  log::info!(
++                     "relay: client frame {} bytes head={}",
++                     bytes.len(),
++                     String::from_utf8_lossy(&bytes[..bytes.len().min(24)])
++                  );
++               }
++            }
++            if let Err(err) = socket.send(&trimmed(message)) {
++               log::warn!("relay: send upstream: {err}");
++               break;
++            }
++         },
++         Err(_) => {
++            socket.shutdown(4000, b"");
++            break;
++         },
++      }
++   }
++   let _ = down.join();
++   Ok(())
++}
++
++/// Server to Phoenix, until the server closes. A close outside the 4000s
++/// becomes 4000 so Phoenix resumes instead of dropping the session.
++fn pump_down(socket: &Socket, writer: &Writer) {
++   let mut zlib = Zlib::new();
++   let mut logged = 0usize;
++   loop {
++      match socket.receive() {
++         Ok(Message::Close(code, reason)) => {
++            log::info!(
++               "relay: server closed {code} reason={:?}",
++               String::from_utf8_lossy(&reason)
++            );
++            let code = if (4000..5000).contains(&code) {
++               code
++            } else {
++               4000
++            };
++            wire::close(writer, code, &reason);
++            break;
++         },
++         Ok(message) => {
++            if logged < 6 {
++               logged += 1;
++               let (kind, head) = match &message {
++                  Message::Text(bytes) => (
++                     "text",
++                     format!(
++                        "{} bytes head={}",
++                        bytes.len(),
++                        String::from_utf8_lossy(&bytes[..bytes.len().min(32)])
++                     ),
++                  ),
++                  Message::Binary(bytes) => ("binary", format!("{} bytes", bytes.len())),
++                  _ => ("other", String::new()),
++               };
++               log::info!("relay: server frame {kind} {head}");
++            }
++            let message = match message {
++               Message::Text(bytes) => {
++                  Message::Text(sanitise::dispatch(&bytes).unwrap_or(bytes))
++               },
++               Message::Binary(bytes) => {
++                  let out = zlib.feed(&bytes);
++                  if logged < 4 {
++                     logged += 1;
++                     log::info!(
++                        "relay: server binary {} bytes -> {} text",
++                        bytes.len(),
++                        out.len()
++                     );
++                  }
++                  if out.is_empty() {
++                     continue;
++                  }
++                  Message::Text(sanitise::dispatch(&out).unwrap_or(out))
++               },
++               other => other,
++            };
++            if wire::write_message(writer, &message).is_err() {
++               socket.shutdown(4000, b"");
++               break;
++            }
++         },
++         Err(err) => {
++            log::info!("relay: server connection ended: {err}");
++            wire::close(writer, 4000, b"relay lost the server");
++            break;
++         },
++      }
++   }
++   let _ = writer
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .shutdown(Shutdown::Both);
++}
++
++/// A continuous zlib stream, as Spacebar's gateway compresses its frames.
++struct Zlib {
++   dec: Decompress,
++}
++
++impl Zlib {
++   fn new() -> Self {
++      Self {
++         dec: Decompress::new(true),
++      }
++   }
++
++   fn feed(&mut self, data: &[u8]) -> Vec<u8> {
++      let mut out = Vec::new();
++      let mut buf = vec![0u8; 64 << 10];
++      let mut input = data;
++      loop {
++         let before_in = self.dec.total_in();
++         let before_out = self.dec.total_out();
++         let status = self.dec.decompress(input, &mut buf, FlushDecompress::Sync);
++         let consumed = usize::try_from(self.dec.total_in() - before_in).unwrap_or(0);
++         let produced = usize::try_from(self.dec.total_out() - before_out).unwrap_or(0);
++         out.extend_from_slice(&buf[..produced]);
++         input = &input[consumed.min(input.len())..];
++         match status {
++            Ok(flate2::Status::StreamEnd) => break,
++            Ok(_) if input.is_empty() && produced < buf.len() => break,
++            Ok(_) => {},
++            Err(_) => break,
++         }
++      }
++      out
++   }
++}
++
++/// A Spacebar-safe copy of a text frame from Phoenix.
++fn trimmed(message: Message) -> Message {
++   match message {
++      Message::Text(bytes) => Message::Text(sanitise::sanitise(&bytes, true).unwrap_or(bytes)),
++      other => other,
++   }
++}
++
++/// The query without its compression, so the relay can read and fix what
++/// Spacebar sends. Phoenix reads plain text frames either way.
++fn uncompressed(query: &str) -> String {
++   let Some(params) = query.strip_prefix('?') else {
++      return query.to_owned();
++   };
++   let kept: Vec<&str> = params
++      .split('&')
++      .filter(|param| !param.starts_with("compress="))
++      .collect();
++   format!("?{}", kept.join("&"))
++}
++
++fn host_of(url: &str) -> &str {
++   let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
++   rest.split(['/', '?']).next().unwrap_or(rest)
++}
+diff --git a/crates/runtime-desktop/src/relay/sanitise.rs b/crates/runtime-desktop/src/relay/sanitise.rs
+new file mode 100644
+index 0000000..f1e102e
+--- /dev/null
++++ b/crates/runtime-desktop/src/relay/sanitise.rs
+@@ -0,0 +1,382 @@
++//! Trims identify (op 2) and presence (op 3) payloads to what Spacebar's
++//! schemas accept. Stricter servers such as Harmony close the gateway on any
++//! key Discord added after them, and Phoenix sends plenty.
++
++use std::time::{SystemTime, UNIX_EPOCH};
++
++use serde::{Deserialize, Serialize};
++use serde_json::{Map, Value};
++
++/// Identify properties Harmony accepts. Its source also lists the native
++/// client ones (`os_arch`, `app_arch`, `os_sdk_version`,
++/// `native_build_number`), but the live server closes the gateway over them.
++const PROPERTIES: [&str; 24] = [
++   "os",
++   "browser",
++   "device",
++   "$os",
++   "$browser",
++   "$device",
++   "os_version",
++   "browser_user_agent",
++   "browser_version",
++   "release_channel",
++   "client_build_number",
++   "client_event_source",
++   "client_version",
++   "system_locale",
++   "has_client_mods",
++   "client_launch_id",
++   "launch_signature",
++   "client_heartbeat_session_id",
++   "is_fast_connect",
++   "gateway_connect_reasons",
++   "referrer",
++   "referring_domain",
++   "referrer_current",
++   "referring_domain_current",
++];
++
++/// Top-level identify keys Spacebar never accepted.
++const DROPPED: [&str; 2] = ["qos_token", "client_state"];
++
++enum Shape {
++   Leaf,
++   Object(&'static [(&'static str, Self)]),
++}
++
++use Shape::{Leaf, Object};
++
++const PRESENCE: &[(&str, Shape)] = &[("afk", Leaf), ("status", Leaf), ("since", Leaf)];
++
++const ACTIVITY: &[(&str, Shape)] = &[
++   ("name", Leaf),
++   ("type", Leaf),
++   ("url", Leaf),
++   ("created_at", Leaf),
++   ("timestamps", Object(&[("start", Leaf), ("end", Leaf)])),
++   ("application_id", Leaf),
++   ("parent_application_id", Leaf),
++   ("details", Leaf),
++   ("details_url", Leaf),
++   ("state", Leaf),
++   ("state_url", Leaf),
++   (
++      "emoji",
++      Object(&[("name", Leaf), ("id", Leaf), ("animated", Leaf)]),
++   ),
++   ("party", Object(&[("id", Leaf), ("size", Leaf)])),
++   (
++      "assets",
++      Object(&[
++         ("large_image", Leaf),
++         ("large_text", Leaf),
++         ("small_image", Leaf),
++         ("small_text", Leaf),
++      ]),
++   ),
++   (
++      "secrets",
++      Object(&[("join", Leaf), ("spectate", Leaf), ("match", Leaf)]),
++   ),
++   ("instance", Leaf),
++   ("flags", Leaf),
++   ("id", Leaf),
++   ("sync_id", Leaf),
++   (
++      "metadata",
++      Object(&[
++         ("button_urls", Leaf),
++         ("context_uri", Leaf),
++         ("album_id", Leaf),
++         ("artist_ids", Leaf),
++      ]),
++   ),
++   ("session_id", Leaf),
++   ("platform", Leaf),
++   ("supported_platforms", Leaf),
++   ("status_display_type", Leaf),
++   ("buttons", Leaf),
++];
++
++#[derive(Deserialize, Serialize)]
++struct Payload {
++   op: u8,
++   d: Value,
++   #[serde(flatten)]
++   rest: Map<String, Value>,
++}
++
++fn pick(mut value: Map<String, Value>, shape: &[(&str, Shape)]) -> Map<String, Value> {
++   let mut picked = Map::new();
++   for (key, rule) in shape {
++      let Some(field) = value.remove(*key) else {
++         continue;
++      };
++      let field = match (rule, field) {
++         (Object(inner), Value::Object(field)) => Value::Object(pick(field, inner)),
++         (_, field) => field,
++      };
++      picked.insert((*key).to_owned(), field);
++   }
++   picked
++}
++
++/// Spacebar types activity flags as a string, Discord sends a number. Harmony
++/// also requires `created_at` and a timestamps `start`, which custom statuses
++/// leave out.
++fn presence(mut value: Map<String, Value>, shown: bool) -> Option<Map<String, Value>> {
++   let Some(Value::Array(mut activities)) = value.remove("activities") else {
++      return None;
++   };
++   if !shown {
++      activities.clear();
++   }
++   let now = SystemTime::now()
++      .duration_since(UNIX_EPOCH)
++      .map_or(0, |elapsed| {
++         u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
++      });
++   let activities = activities
++      .into_iter()
++      .map(|activity| match activity {
++         Value::Object(activity) => {
++            let mut activity = pick(activity, ACTIVITY);
++            if let Some(Value::Number(flags)) = activity.get("flags") {
++               let flags = flags.to_string();
++               activity.insert("flags".to_owned(), Value::String(flags));
++            }
++            activity.entry("created_at").or_insert(Value::from(now));
++            if let Some(Value::Object(timestamps)) = activity.get_mut("timestamps") {
++               timestamps.entry("start").or_insert(Value::from(now));
++            }
++            Value::Object(activity)
++         },
++         other => other,
++      })
++      .collect();
++   let mut picked = pick(value, PRESENCE);
++   picked.insert("activities".to_owned(), Value::Array(activities));
++   Some(picked)
++}
++
++fn identify(mut data: Map<String, Value>, activities: bool) -> Map<String, Value> {
++   for key in DROPPED {
++      data.remove(key);
++   }
++   if let Some(Value::Object(properties)) = data.get_mut("properties") {
++      properties.retain(|key, _| PROPERTIES.contains(&key.as_str()));
++   }
++   if let Some(Value::Object(presence)) = data.get("presence").cloned()
++      && let Some(trimmed) = self::presence(presence, activities)
++   {
++      data.insert("presence".to_owned(), Value::Object(trimmed));
++   }
++   data
++}
++
++/// The trimmed payload, or `None` to send the frame as it is. Without
++/// `activities` the presence goes out with none.
++pub fn sanitise(frame: &[u8], activities: bool) -> Option<Vec<u8>> {
++   let mut payload = serde_json::from_slice::<Payload>(frame).ok()?;
++   payload.d = match (payload.op, payload.d) {
++      (2, Value::Object(data)) => Value::Object(identify(data, activities)),
++      (3, Value::Object(data)) => Value::Object(presence(data, activities)?),
++      _ => return None,
++   };
++   serde_json::to_vec(&payload).ok()
++}
++
++/// Harmony sends a guild's `version` as a string where Discord sends a
++/// number, and Phoenix drops a READY whose guilds don't decode. Spacebar
++/// also sends `null` for some flags Phoenix reads as true or false, and `-1`
++/// for a guild's AFK timeout, which Phoenix reads as a count of seconds.
++fn guild(guild: &mut Value) {
++   if let Some(version) = guild.get_mut("version")
++      && let Value::String(text) = version
++   {
++      *version = text.parse::<u64>().map_or(Value::Null, Value::from);
++   }
++   let flags = ["premium_progress_bar_enabled"];
++   let fields = if guild.get("properties").is_some_and(Value::is_object) {
++      &mut guild["properties"]
++   } else {
++      &mut *guild
++   };
++   force_bools(fields, &flags);
++   afk_timeout(fields);
++   if let Some(Value::Array(states)) = guild.get_mut("voice_states") {
++      for state in states {
++         force_bools(state, &VOICE_FLAGS);
++      }
++   }
++}
++
++/// Discord's default AFK timeout, in seconds.
++const AFK_TIMEOUT: u64 = 300;
++
++/// Sets a negative `afk_timeout` to Discord's default.
++fn afk_timeout(fields: &mut Value) {
++   if let Some(timeout) = fields.get_mut("afk_timeout")
++      && timeout.as_i64().is_some_and(i64::is_negative)
++   {
++      *timeout = Value::from(AFK_TIMEOUT);
++   }
++}
++
++const VOICE_FLAGS: [&str; 7] =
++   ["deaf", "mute", "self_deaf", "self_mute", "self_video", "self_stream", "suppress"];
++
++/// Sets each of `keys` that is present but not true or false to false.
++fn force_bools(fields: &mut Value, keys: &[&str]) -> bool {
++   let Value::Object(fields) = fields else {
++      return false;
++   };
++   let mut changed = false;
++   for &key in keys {
++      if fields.get(key).is_some_and(|value| !value.is_boolean()) {
++         fields.insert(key.to_owned(), Value::Bool(false));
++         changed = true;
++      }
++   }
++   changed
++}
++
++/// Spacebar sends `null` for a relationship's spam and stranger flags, and
++/// Phoenix drops every friend from READY when one doesn't decode.
++fn relationship(relationship: &mut Value) -> bool {
++   force_bools(relationship, &["is_spam_request", "stranger_request"])
++}
++
++/// Spacebar's own avatar decorations have short SKU ids where Discord's are
++/// snowflakes, and Phoenix drops the whole DM whose recipient wears one. The
++/// id is rebuilt from the asset hash, with bit 60 set for a snowflake's length,
++/// the same way the Spacebar plugin does so it can still find the image.
++fn decorations(value: &mut Value) {
++   match value {
++      Value::Array(items) => items.iter_mut().for_each(decorations),
++      Value::Object(fields) => {
++         if let Some(Value::Object(decoration)) = fields.get_mut("avatar_decoration_data")
++            && let Some(sku) = decoration_sku(decoration)
++         {
++            decoration.insert("sku_id".to_owned(), Value::String(sku));
++         }
++         fields.values_mut().for_each(decorations);
++      },
++      _ => {},
++   }
++}
++
++fn decoration_sku(decoration: &Map<String, Value>) -> Option<String> {
++   let sku = decoration.get("sku_id").and_then(Value::as_str).unwrap_or_default();
++   if sku.len() >= 17 && sku.bytes().all(|b| b.is_ascii_digit()) {
++      return None;
++   }
++   let asset = decoration.get("asset")?.as_str()?;
++   let hex = asset.strip_prefix("a_").unwrap_or(asset).get(..15)?;
++   u64::from_str_radix(hex, 16).ok().map(|id| (id | 1 << 60).to_string())
++}
++
++fn each(data: &mut Value, key: &str, fix: fn(&mut Value) -> bool) {
++   if let Some(Value::Array(items)) = data.get_mut(key) {
++      for item in items {
++         fix(item);
++      }
++   }
++}
++
++/// Spacebar writes `mute_config.end_time` as unix milliseconds where Discord's
++/// schema reads an RFC 3339 string, and sends `null` for the window. Phoenix
++/// drops the whole READY over the first one, so drop the field instead: both
++/// are `Option`s and read as absent.
++fn mute_configs(value: &mut Value) {
++   match value {
++      Value::Object(map) => {
++         if let Some(config) = map.get_mut("mute_config").and_then(Value::as_object_mut) {
++            if config.get("end_time").is_some_and(Value::is_number) {
++               config.remove("end_time");
++            }
++            if config.get("selected_time_window").is_some_and(Value::is_null) {
++               config.remove("selected_time_window");
++            }
++         }
++         for child in map.values_mut() {
++            mute_configs(child);
++         }
++      },
++      Value::Array(list) => {
++         for child in list {
++            mute_configs(child);
++         }
++      },
++      _ => {},
++   }
++}
++
++/// Build 2498's READY decoder reads `private_channels` as a fixed nine-element
++/// array: a tenth makes the member end early with "trailing characters" at its
++/// comma and the whole READY fails to apply. Keep the nine newest channels.
++fn private_channels(data: &mut Value) {
++   if let Some(Value::Array(channels)) = data.get_mut("private_channels") {
++      channels.sort_by_key(|channel| {
++         std::cmp::Reverse(
++            channel
++               .get("last_message_id")
++               .and_then(Value::as_str)
++               .and_then(|id| id.parse::<u64>().ok())
++               .unwrap_or(0),
++         )
++      });
++      channels.truncate(9);
++   }
++}
++
++/// A server dispatch fixed up for Phoenix (guild versions, friends and DMs),
++/// attachment flags), or `None` to pass it as it is.
++pub fn dispatch(frame: &[u8]) -> Option<Vec<u8>> {
++   let head = &frame[..frame.len().min(64)];
++   let has = |name: &[u8]| head.windows(name.len()).any(|window| window == name);
++   let names: [&[u8]; 12] = [
++      b"\"t\":\"READY\"",
++      b"\"t\":\"GUILD_CREATE\"",
++      b"\"t\":\"GUILD_UPDATE\"",
++      b"\"t\":\"USER_UPDATE\"",
++      b"\"t\":\"MESSAGE_CREATE\"",
++      b"\"t\":\"MESSAGE_UPDATE\"",
++      b"\"t\":\"RELATIONSHIP_ADD\"",
++      b"\"t\":\"CHANNEL_CREATE\"",
++      b"\"t\":\"CHANNEL_UPDATE\"",
++      b"\"t\":\"CHANNEL_DELETE\"",
++      b"\"t\":\"GUILD_DELETE\"",
++      b"\"t\":\"VOICE_STATE_UPDATE\"",
++   ];
++   if !names.into_iter().any(has) {
++      return None;
++   }
++   let mut payload = serde_json::from_slice::<Payload>(frame).ok()?;
++   match payload.rest.get("t").and_then(Value::as_str) {
++      Some("READY") => {
++         each(&mut payload.d, "guilds", |value| {
++            guild(value);
++            true
++         });
++         each(&mut payload.d, "relationships", relationship);
++         decorations(&mut payload.d);
++         private_channels(&mut payload.d);
++         mute_configs(&mut payload.d);
++      },
++      Some("GUILD_CREATE") => guild(&mut payload.d),
++      Some("RELATIONSHIP_ADD") => {
++         if !relationship(&mut payload.d) {
++            return None;
++         }
++      },
++      Some("VOICE_STATE_UPDATE") => {
++         if !force_bools(&mut payload.d, &VOICE_FLAGS) {
++            return None;
++         }
++      },
++      _ => return None,
++   }
++   serde_json::to_vec(&payload).ok()
++}
+diff --git a/crates/runtime-desktop/src/relay/upstream.rs b/crates/runtime-desktop/src/relay/upstream.rs
+new file mode 100644
+index 0000000..036e0b5
+--- /dev/null
++++ b/crates/runtime-desktop/src/relay/upstream.rs
+@@ -0,0 +1,430 @@
++//! The server side of the relay through `WinHTTP`'s websockets, so TLS,
++//! certificates and the proxy are the system's.
++
++use std::{ffi::c_void, io, ptr};
++
++use super::wire::Message;
++
++const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
++const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
++const WINHTTP_ADDREQ_FLAG_ADD: u32 = 0x2000_0000;
++const WINHTTP_ADDREQ_FLAG_REPLACE: u32 = 0x8000_0000;
++const WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET: u32 = 114;
++const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
++const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
++const CONNECT_TIMEOUT_MS: i32 = 15_000;
++
++const BINARY_MESSAGE: i32 = 0;
++const BINARY_FRAGMENT: i32 = 1;
++const UTF8_MESSAGE: i32 = 2;
++const UTF8_FRAGMENT: i32 = 3;
++const CLOSE: i32 = 4;
++
++#[link(name = "winhttp")]
++unsafe extern "system" {
++   fn WinHttpOpen(
++      agent: *const u16,
++      access_type: u32,
++      proxy: *const u16,
++      proxy_bypass: *const u16,
++      flags: u32,
++   ) -> *mut c_void;
++   fn WinHttpCloseHandle(handle: *mut c_void) -> i32;
++   fn WinHttpSetTimeouts(
++      handle: *mut c_void,
++      resolve: i32,
++      connect: i32,
++      send: i32,
++      receive: i32,
++   ) -> i32;
++   fn WinHttpConnect(
++      session: *mut c_void,
++      server_name: *const u16,
++      port: u16,
++      reserved: u32,
++   ) -> *mut c_void;
++   fn WinHttpOpenRequest(
++      connect: *mut c_void,
++      verb: *const u16,
++      object_name: *const u16,
++      version: *const u16,
++      referrer: *const u16,
++      accept_types: *const *const u16,
++      flags: u32,
++   ) -> *mut c_void;
++   fn WinHttpSetOption(
++      handle: *mut c_void,
++      option: u32,
++      buffer: *const c_void,
++      buffer_len: u32,
++   ) -> i32;
++   fn WinHttpAddRequestHeaders(
++      request: *mut c_void,
++      headers: *const u16,
++      headers_len: u32,
++      modifiers: u32,
++   ) -> i32;
++   fn WinHttpSendRequest(
++      request: *mut c_void,
++      headers: *const u16,
++      headers_len: u32,
++      optional: *const c_void,
++      optional_len: u32,
++      total_len: u32,
++      context: usize,
++   ) -> i32;
++   fn WinHttpReceiveResponse(request: *mut c_void, reserved: *mut c_void) -> i32;
++   fn WinHttpQueryHeaders(
++      request: *mut c_void,
++      info_level: u32,
++      name: *const u16,
++      buffer: *mut c_void,
++      buffer_len: *mut u32,
++      index: *mut u32,
++   ) -> i32;
++   fn WinHttpWebSocketCompleteUpgrade(request: *mut c_void, context: usize) -> *mut c_void;
++   fn WinHttpWebSocketSend(
++      socket: *mut c_void,
++      buffer_type: i32,
++      buffer: *const c_void,
++      buffer_len: u32,
++   ) -> u32;
++   fn WinHttpWebSocketReceive(
++      socket: *mut c_void,
++      buffer: *mut c_void,
++      buffer_len: u32,
++      read: *mut u32,
++      buffer_type: *mut i32,
++   ) -> u32;
++   fn WinHttpWebSocketShutdown(
++      socket: *mut c_void,
++      status: u16,
++      reason: *const c_void,
++      reason_len: u32,
++   ) -> u32;
++   fn WinHttpWebSocketQueryCloseStatus(
++      socket: *mut c_void,
++      status: *mut u16,
++      reason: *mut c_void,
++      reason_len: u32,
++      consumed: *mut u32,
++   ) -> u32;
++}
++
++struct Handle(*mut c_void);
++
++impl Handle {
++   fn check(handle: *mut c_void, context: &str) -> io::Result<Self> {
++      if handle.is_null() {
++         Err(os_error(context))
++      } else {
++         Ok(Self(handle))
++      }
++   }
++}
++
++impl Drop for Handle {
++   fn drop(&mut self) {
++      // SAFETY: `self.0` is a live WinHTTP handle owned by this guard.
++      unsafe { WinHttpCloseHandle(self.0) };
++   }
++}
++
++fn os_error(context: &str) -> io::Error {
++   let err = io::Error::last_os_error();
++   io::Error::new(err.kind(), format!("{context}: {err}"))
++}
++
++fn code_error(code: u32, context: &str) -> io::Error {
++   let err = io::Error::from_raw_os_error(i32::try_from(code).unwrap_or(i32::MAX));
++   io::Error::new(err.kind(), format!("{context}: {err}"))
++}
++
++fn wide(text: &str) -> Vec<u16> {
++   text.encode_utf16().chain(std::iter::once(0)).collect()
++}
++
++fn len_u32(len: usize) -> io::Result<u32> {
++   u32::try_from(len).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too large"))
++}
++
++/// One websocket to a gateway. `WinHTTP` allows one send and one receive at
++/// a time from different threads, which is how the relay uses it.
++pub struct Socket {
++   handle: Handle,
++   _connection: Handle,
++   _session: Handle,
++}
++
++#[expect(
++   clippy::non_send_fields_in_send_ty,
++   reason = "WinHTTP handles are thread-safe"
++)]
++// SAFETY: WinHTTP handles may be used from any thread, and the relay keeps to
++// one sender and one receiver.
++unsafe impl Send for Socket {}
++// SAFETY: as above.
++unsafe impl Sync for Socket {}
++
++struct Parts<'a> {
++   secure: bool,
++   host: &'a str,
++   port: u16,
++   path: &'a str,
++}
++
++fn parse(url: &str) -> io::Result<Parts<'_>> {
++   let bad = || io::Error::new(io::ErrorKind::InvalidInput, "not a ws:// or wss:// URL");
++   let (secure, rest) = if let Some(rest) = url.strip_prefix("wss://") {
++      (true, rest)
++   } else {
++      (false, url.strip_prefix("ws://").ok_or_else(bad)?)
++   };
++   let split = rest.find(['/', '?']).unwrap_or(rest.len());
++   let (authority, path) = rest.split_at(split);
++   let (host, port) = match authority.rsplit_once(':') {
++      Some((host, port)) => (host, port.parse().map_err(|_| bad())?),
++      None => (authority, if secure { 443 } else { 80 }),
++   };
++   if host.is_empty() {
++      return Err(bad());
++   }
++   Ok(Parts {
++      secure,
++      host,
++      port,
++      path: if path.is_empty() { "/" } else { path },
++   })
++}
++
++/// Opens the upgrade request and reads its answer, which must be a 101.
++fn upgrade_request(
++   connection: &Handle,
++   parts: &Parts<'_>,
++   headers: &[(String, String)],
++) -> io::Result<Handle> {
++   let verb = wide("GET");
++   let path = wide(parts.path);
++   // SAFETY: `verb` and `path` are NUL-terminated UTF-16.
++   let request = Handle::check(
++      unsafe {
++         WinHttpOpenRequest(
++            connection.0,
++            verb.as_ptr(),
++            path.as_ptr(),
++            ptr::null(),
++            ptr::null(),
++            ptr::null(),
++            if parts.secure { WINHTTP_FLAG_SECURE } else { 0 },
++         )
++      },
++      "WinHttpOpenRequest",
++   )?;
++   // SAFETY: `request.0` is live, the option takes no buffer.
++   if unsafe {
++      WinHttpSetOption(
++         request.0,
++         WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET,
++         ptr::null(),
++         0,
++      )
++   } == 0
++   {
++      return Err(os_error("WinHttpSetOption"));
++   }
++   for (name, value) in headers {
++      if [name, value]
++         .iter()
++         .any(|part| part.contains(['\r', '\n', '\0']))
++      {
++         continue;
++      }
++      let line = wide(&format!("{name}: {value}\r\n"));
++      // SAFETY: `line` holds `len` UTF-16 units before its NUL.
++      if unsafe {
++         WinHttpAddRequestHeaders(
++            request.0,
++            line.as_ptr(),
++            len_u32(line.len() - 1)?,
++            WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
++         )
++      } == 0
++      {
++         return Err(os_error("WinHttpAddRequestHeaders"));
++      }
++   }
++   // SAFETY: `request.0` is live and the request has no body.
++   if unsafe { WinHttpSendRequest(request.0, ptr::null(), 0, ptr::null(), 0, 0, 0) } == 0 {
++      return Err(os_error("WinHttpSendRequest"));
++   }
++   // SAFETY: the request was sent.
++   if unsafe { WinHttpReceiveResponse(request.0, ptr::null_mut()) } == 0 {
++      return Err(os_error("WinHttpReceiveResponse"));
++   }
++   let mut status = 0u32;
++   let mut status_len = len_u32(size_of::<u32>())?;
++   // SAFETY: `status` is `status_len` writable bytes.
++   if unsafe {
++      WinHttpQueryHeaders(
++         request.0,
++         WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
++         ptr::null(),
++         (&raw mut status).cast(),
++         &raw mut status_len,
++         ptr::null_mut(),
++      )
++   } == 0
++   {
++      return Err(os_error("WinHttpQueryHeaders"));
++   }
++   if status != 101 {
++      return Err(io::Error::other(format!(
++         "the server answered {status}, not an upgrade"
++      )));
++   }
++   Ok(request)
++}
++
++impl Socket {
++   pub fn connect(url: &str, headers: &[(String, String)]) -> io::Result<Self> {
++      let parts = parse(url)?;
++      let agent = wide("Sunbird");
++      // SAFETY: `agent` is NUL-terminated UTF-16.
++      let session = Handle::check(
++         unsafe {
++            WinHttpOpen(
++               agent.as_ptr(),
++               WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
++               ptr::null(),
++               ptr::null(),
++               0,
++            )
++         },
++         "WinHttpOpen",
++      )?;
++      // SAFETY: `session.0` is live. The receive timeout stays infinite, a
++      // gateway can be quiet for longer than any fixed one.
++      unsafe {
++         WinHttpSetTimeouts(
++            session.0,
++            CONNECT_TIMEOUT_MS,
++            CONNECT_TIMEOUT_MS,
++            CONNECT_TIMEOUT_MS,
++            0,
++         )
++      };
++      let host = wide(parts.host);
++      // SAFETY: `host` is NUL-terminated UTF-16.
++      let connection = Handle::check(
++         unsafe { WinHttpConnect(session.0, host.as_ptr(), parts.port, 0) },
++         "WinHttpConnect",
++      )?;
++      let request = upgrade_request(&connection, &parts, headers)?;
++      // SAFETY: the response is a 101 to an upgrade request.
++      let socket = Handle::check(
++         unsafe { WinHttpWebSocketCompleteUpgrade(request.0, 0) },
++         "WinHttpWebSocketCompleteUpgrade",
++      )?;
++      Ok(Self {
++         handle: socket,
++         _connection: connection,
++         _session: session,
++      })
++   }
++
++   pub fn send(&self, message: &Message) -> io::Result<()> {
++      let (kind, data) = match message {
++         Message::Text(data) => (UTF8_MESSAGE, data),
++         Message::Binary(data) => (BINARY_MESSAGE, data),
++         Message::Close(code, reason) => {
++            self.shutdown(*code, reason);
++            return Ok(());
++         },
++      };
++      // SAFETY: `data` is valid for its length.
++      let code = unsafe {
++         WinHttpWebSocketSend(
++            self.handle.0,
++            kind,
++            data.as_ptr().cast(),
++            len_u32(data.len())?,
++         )
++      };
++      if code == 0 {
++         Ok(())
++      } else {
++         Err(code_error(code, "WinHttpWebSocketSend"))
++      }
++   }
++
++   /// The next whole message from the server.
++   pub fn receive(&self) -> io::Result<Message> {
++      let mut data = Vec::new();
++      let mut chunk = vec![0u8; 64 << 10];
++      loop {
++         let mut read = 0u32;
++         let mut kind = 0i32;
++         // SAFETY: `chunk` is writable for its length.
++         let code = unsafe {
++            WinHttpWebSocketReceive(
++               self.handle.0,
++               chunk.as_mut_ptr().cast(),
++               len_u32(chunk.len())?,
++               &raw mut read,
++               &raw mut kind,
++            )
++         };
++         if code != 0 {
++            return Err(code_error(code, "WinHttpWebSocketReceive"));
++         }
++         data.extend_from_slice(&chunk[..read as usize]);
++         match kind {
++            BINARY_FRAGMENT | UTF8_FRAGMENT => {},
++            BINARY_MESSAGE => return Ok(Message::Binary(data)),
++            UTF8_MESSAGE => return Ok(Message::Text(data)),
++            CLOSE => return Ok(self.close_status()),
++            _ => return Err(io::Error::other(format!("unknown buffer type {kind}"))),
++         }
++      }
++   }
++
++   fn close_status(&self) -> Message {
++      let mut status = 1005u16;
++      let mut reason = [0u8; 123];
++      let mut consumed = 0u32;
++      // SAFETY: `reason` is writable for its length.
++      let code = unsafe {
++         WinHttpWebSocketQueryCloseStatus(
++            self.handle.0,
++            &raw mut status,
++            reason.as_mut_ptr().cast(),
++            123,
++            &raw mut consumed,
++         )
++      };
++      if code != 0 {
++         return Message::Close(1005, Vec::new());
++      }
++      Message::Close(status, reason[..(consumed as usize).min(123)].to_vec())
++   }
++
++   /// Sends a close without waiting for the server's, which the receiving
++   /// thread reads.
++   pub fn shutdown(&self, code: u16, reason: &[u8]) {
++      let code = if matches!(code, 1000 | 1001 | 3000..5000) {
++         code
++      } else {
++         4000
++      };
++      let reason = &reason[..reason.len().min(123)];
++      // SAFETY: `reason` is valid for its length.
++      unsafe {
++         WinHttpWebSocketShutdown(
++            self.handle.0,
++            code,
++            reason.as_ptr().cast(),
++            u32::try_from(reason.len()).unwrap_or(0),
++         );
++      }
++   }
++}
+diff --git a/crates/runtime-desktop/src/relay/wire.rs b/crates/runtime-desktop/src/relay/wire.rs
+new file mode 100644
+index 0000000..4a0cac9
+--- /dev/null
++++ b/crates/runtime-desktop/src/relay/wire.rs
+@@ -0,0 +1,246 @@
++//! The websocket framing Phoenix speaks to the relay, RFC 6455 without
++//! extensions: none are offered back in the handshake.
++
++use std::{
++   io::{self, Read, Write},
++   sync::PoisonError,
++};
++
++use super::Writer;
++
++const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
++const LIMIT: u64 = 64 << 20;
++
++const CONTINUATION: u8 = 0;
++const TEXT: u8 = 1;
++const BINARY: u8 = 2;
++const CLOSE: u8 = 8;
++const PING: u8 = 9;
++const PONG: u8 = 10;
++
++pub enum Message {
++   Text(Vec<u8>),
++   Binary(Vec<u8>),
++   Close(u16, Vec<u8>),
++}
++
++fn invalid(message: &str) -> io::Error {
++   io::Error::new(io::ErrorKind::InvalidData, message.to_owned())
++}
++
++struct Frame {
++   fin: bool,
++   opcode: u8,
++   payload: Vec<u8>,
++}
++
++fn read_frame(reader: &mut impl Read) -> io::Result<Frame> {
++   let mut head = [0u8; 2];
++   reader.read_exact(&mut head)?;
++   let len = match head[1] & 0x7F {
++      126 => {
++         let mut bytes = [0u8; 2];
++         reader.read_exact(&mut bytes)?;
++         u64::from(u16::from_be_bytes(bytes))
++      },
++      127 => {
++         let mut bytes = [0u8; 8];
++         reader.read_exact(&mut bytes)?;
++         u64::from_be_bytes(bytes)
++      },
++      len => u64::from(len),
++   };
++   if len > LIMIT {
++      return Err(invalid("frame too large"));
++   }
++   let mask = if head[1] & 0x80 == 0 {
++      None
++   } else {
++      let mut mask = [0u8; 4];
++      reader.read_exact(&mut mask)?;
++      Some(mask)
++   };
++   let mut payload = vec![0u8; usize::try_from(len).map_err(|_| invalid("frame too large"))?];
++   reader.read_exact(&mut payload)?;
++   if let Some(mask) = mask {
++      for (byte, key) in payload.iter_mut().zip(mask.iter().cycle()) {
++         *byte ^= key;
++      }
++   }
++   Ok(Frame {
++      fin: head[0] & 0x80 != 0,
++      opcode: head[0] & 0x0F,
++      payload,
++   })
++}
++
++fn write_frame(writer: &Writer, opcode: u8, payload: &[u8]) -> io::Result<()> {
++   let mut head = Vec::with_capacity(10);
++   head.push(0x80 | opcode);
++   match u16::try_from(payload.len()) {
++      Ok(len) if len < 126 => head.extend_from_slice(&len.to_be_bytes()[1..]),
++      Ok(len) => {
++         head.push(126);
++         head.extend_from_slice(&len.to_be_bytes());
++      },
++      Err(_) => {
++         head.push(127);
++         head.extend_from_slice(&(payload.len() as u64).to_be_bytes());
++      },
++   }
++   let mut stream = writer.lock().unwrap_or_else(PoisonError::into_inner);
++   stream.write_all(&head)?;
++   stream.write_all(payload)?;
++   stream.flush()
++}
++
++/// The next whole message, answering pings on the way.
++pub fn read_message(reader: &mut impl Read, writer: &Writer) -> io::Result<Message> {
++   let mut kind = None;
++   let mut data = Vec::new();
++   loop {
++      let frame = read_frame(reader)?;
++      match frame.opcode {
++         PING => write_frame(writer, PONG, &frame.payload)?,
++         PONG => {},
++         CLOSE => {
++            let code = frame
++               .payload
++               .first_chunk::<2>()
++               .map_or(1005, |code| u16::from_be_bytes(*code));
++            return Ok(Message::Close(
++               code,
++               frame.payload.get(2..).unwrap_or_default().to_vec(),
++            ));
++         },
++         TEXT | BINARY if kind.is_none() => {
++            kind = Some(frame.opcode);
++            data = frame.payload;
++         },
++         CONTINUATION if kind.is_some() => {
++            if (data.len() + frame.payload.len()) as u64 > LIMIT {
++               return Err(invalid("message too large"));
++            }
++            data.extend_from_slice(&frame.payload);
++         },
++         _ => return Err(invalid("unexpected frame")),
++      }
++      if frame.fin
++         && let Some(kind) = kind
++      {
++         return Ok(if kind == TEXT {
++            Message::Text(data)
++         } else {
++            Message::Binary(data)
++         });
++      }
++   }
++}
++
++pub fn write_message(writer: &Writer, message: &Message) -> io::Result<()> {
++   match message {
++      Message::Text(data) => write_frame(writer, TEXT, data),
++      Message::Binary(data) => write_frame(writer, BINARY, data),
++      Message::Close(code, reason) => {
++         let mut payload = code.to_be_bytes().to_vec();
++         payload.extend_from_slice(&reason[..reason.len().min(120)]);
++         write_frame(writer, CLOSE, &payload)
++      },
++   }
++}
++
++/// Closes Phoenix's side. It may already be gone.
++pub fn close(writer: &Writer, code: u16, reason: &[u8]) {
++   let _ = write_message(writer, &Message::Close(code, reason.to_vec()));
++}
++
++pub fn accept_key(key: &str) -> String {
++   base64(&sha1(format!("{key}{GUID}").as_bytes()))
++}
++
++#[expect(
++   clippy::many_single_char_names,
++   reason = "the names SHA-1 is specified with"
++)]
++fn sha1(data: &[u8]) -> [u8; 20] {
++   let mut state: [u32; 5] = [
++      0x6745_2301,
++      0xEFCD_AB89,
++      0x98BA_DCFE,
++      0x1032_5476,
++      0xC3D2_E1F0,
++   ];
++   let mut message = data.to_vec();
++   message.push(0x80);
++   while message.len() % 64 != 56 {
++      message.push(0);
++   }
++   message.extend_from_slice(&((data.len() as u64).wrapping_mul(8)).to_be_bytes());
++   for block in message.as_chunks::<64>().0 {
++      let mut words = [0u32; 80];
++      for (word, bytes) in words.iter_mut().zip(block.as_chunks::<4>().0) {
++         *word = u32::from_be_bytes(*bytes);
++      }
++      for at in 16..80 {
++         words[at] =
++            (words[at - 3] ^ words[at - 8] ^ words[at - 14] ^ words[at - 16]).rotate_left(1);
++      }
++      let [mut a, mut b, mut c, mut d, mut e] = state;
++      for (at, word) in words.iter().enumerate() {
++         let (mix, constant) = match at {
++            0..=19 => ((b & c) | (!b & d), 0x5A82_7999),
++            20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
++            40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
++            _ => (b ^ c ^ d, 0xCA62_C1D6),
++         };
++         let next = a
++            .rotate_left(5)
++            .wrapping_add(mix)
++            .wrapping_add(e)
++            .wrapping_add(constant)
++            .wrapping_add(*word);
++         e = d;
++         d = c;
++         c = b.rotate_left(30);
++         b = a;
++         a = next;
++      }
++      for (slot, value) in state.iter_mut().zip([a, b, c, d, e]) {
++         *slot = slot.wrapping_add(value);
++      }
++   }
++   let mut out = [0u8; 20];
++   for (bytes, value) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
++      *bytes = value.to_be_bytes();
++   }
++   out
++}
++
++fn base64(data: &[u8]) -> String {
++   const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++   let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
++   for chunk in data.chunks(3) {
++      let bytes = [0, 1, 2].map(|at| chunk.get(at).copied().unwrap_or(0));
++      let group = u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]]);
++      for at in 0..4 {
++         if at <= chunk.len() {
++            let index = (group >> (18 - 6 * at)) & 63;
++            out.push(char::from(TABLE[index as usize]));
++         } else {
++            out.push('=');
++         }
++      }
++   }
++   out
++}
++
++#[cfg(test)]
++mod tests {
++   #[test]
++   fn accept_key_matches_rfc() {
++      assert_eq!(
++         super::accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
++         "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
++      );
++   }
++}
+diff --git a/crates/runtime-desktop/src/spacebar.rs b/crates/runtime-desktop/src/spacebar.rs
+new file mode 100644
+index 0000000..f950d2b
+--- /dev/null
++++ b/crates/runtime-desktop/src/spacebar.rs
+@@ -0,0 +1,139 @@
++//! Redirects Desktop Phoenix's own URLs to a Spacebar instance.
++//!
++//! Desktop reaches the network through `libdiscord`'s HTTP transport, which the
++//! `discord` module already detours, so the rewrite happens on the live request
++//! before it is sent.
++
++/// The Spacebar instance this build sends Discord's own API, CDN and gateway
++/// traffic to (the public instance of the spacebarchat project).
++pub const SPACEBAR_API: &str = "https://api.rory.server.spacebar.chat";
++pub const SPACEBAR_CDN: &str = "https://cdn.rory.server.spacebar.chat";
++/// Spacebar reads `version` (not Discord's `v`) and requires 8. `encoding=json`
++/// keeps the client and server on the same wire format.
++pub const SPACEBAR_GATEWAY: &str =
++   "wss://gateway.rory.server.spacebar.chat:443/?version=8&encoding=json";
++
++/// The gateway URL the instance itself publishes, host and port only, without
++/// the query the client appends.
++#[cfg(feature = "spacebar")]
++pub const SPACEBAR_GATEWAY_HOST: &str = "wss://gateway.rory.server.spacebar.chat:443";
++
++/// Sends the gateway at the Spacebar instance instead of Discord.
++///
++/// The endpoints stack is a compiled constant this build reads through a single
++/// `lea rdx, [rip+..]` plus an immediate length, so the rewrite repoints both
++/// at this build's instance. The longer URL lives in a zero run inside the same
++/// image, which keeps the displacement within reach.
++#[cfg(feature = "spacebar")]
++pub fn rewrite_gateway_url(image: &phoenix_hook::image::Image<'static>) -> Result<(), String> {
++   let old = b"wss://gateway.discord.gg";
++   let Some(&old_addr) = image.find_bytes(old).first() else {
++      return Err("the compiled gateway URL is not in the image".to_owned());
++   };
++   let url = SPACEBAR_GATEWAY_HOST.as_bytes();
++   let Some(slack) = image
++      .find_bytes(&[0u8; 64])
++      .into_iter()
++      .filter(|at| {
++         image
++            .segments
++            .iter()
++            .any(|segment| !segment.executable && segment.contains(*at + url.len()))
++            && *at > old_addr
++      })
++      .next()
++   else {
++      return Err("no zero run to hold the longer gateway URL".to_owned());
++   };
++   // The one reference into the constant, filtered to the endpoint builder's
++   // `lea rdx` so a second, unrelated hit cannot be patched.
++   let Some((field, _)) = image
++      .rip_refs(old_addr..old_addr + old.len())
++      .into_iter()
++      .find(|&(field, _)| {
++         let lea = field - 3;
++         let Some(bytes) = image.read(lea, 12) else {
++            return false;
++         };
++         bytes[..3] == [0x48, 0x8D, 0x15]
++            && bytes[7..10] == [0x48, 0x8D, 0x4D]
++            && bytes[11] == 0x6A
++      })
++   else {
++      return Err("the endpoint builder's reference was not found".to_owned());
++   };
++   let lea = field - 3;
++   let len_field = lea + 11;
++   let old_len = image.read(len_field, 2).map(|bytes| bytes[1]);
++   if old_len != Some(old.len() as u8) {
++      return Err("the reference does not carry the compiled gateway length".to_owned());
++   }
++
++   let mut disp = [0u8; 4];
++   disp.copy_from_slice(
++      &image
++         .read(field, 4)
++         .ok_or_else(|| "the reference is not readable".to_owned())?,
++   );
++   let new = i32::try_from(slack as isize - (lea + 7) as isize)
++      .map_err(|_| "the gateway URL would be out of displacement range".to_owned())?;
++   disp.copy_from_slice(&new.to_le_bytes());
++
++   // SAFETY: no thread reads the endpoint constant or the builder's `lea`
++   // while these 6 bytes are written, and both writes are single words.
++   unsafe {
++      image
++         .write_code(slack, url)
++         .map_err(|err| format!("writing the gateway URL failed: {err}"))?;
++      image
++         .write_code(field, &disp)
++         .map_err(|err| format!("repointing the endpoint reference failed: {err}"))?;
++      image
++         .write_code(len_field + 1, &[url.len() as u8])
++         .map_err(|err| format!("lengthening the endpoint reference failed: {err}"))?;
++   }
++   log::info!("spacebar: gateway URL now {SPACEBAR_GATEWAY_HOST}");
++   Ok(())
++}
++
++/// Rewrites one of Discord's own URLs to this build's Spacebar instance, or
++/// `None` when the URL needs no change.
++#[must_use]
++pub fn redirect(url: &str) -> Option<String> {
++   let after = |host: &str| url.strip_prefix(host).map(str::to_owned);
++   if let Some(path) = after("https://discord.com")
++      .or_else(|| after("https://discordapp.com"))
++      .or_else(|| after("https://api.discord.com"))
++      .or_else(|| after("https://canary.discord.com"))
++      .or_else(|| after("https://ptb.discord.com"))
++   {
++      return Some(format!("{SPACEBAR_API}{path}"));
++   }
++   if let Some(path) = after("https://cdn.discordapp.com")
++      .or_else(|| after("https://media.discordapp.net"))
++   {
++      return Some(format!("{SPACEBAR_CDN}{path}"));
++   }
++   if url.starts_with("wss://gateway.discord.gg") {
++      return Some(SPACEBAR_GATEWAY.to_owned());
++   }
++   None
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn maps_api_and_cdn() {
++      assert_eq!(
++         redirect("https://discord.com/api/v9/users/@me").as_deref(),
++         Some("https://api.rory.server.spacebar.chat/api/v9/users/@me")
++      );
++      assert_eq!(
++         redirect("https://cdn.discordapp.com/attachments/1/2.png").as_deref(),
++         Some("https://cdn.rory.server.spacebar.chat/attachments/1/2.png")
++      );
++      assert_eq!(redirect("https://example.com/x"), None);
++   }
++}
+diff --git a/crates/runtime/Cargo.toml b/crates/runtime/Cargo.toml
+index 7eebde0..46e8bee 100644
+--- a/crates/runtime/Cargo.toml
++++ b/crates/runtime/Cargo.toml
+@@ -30,6 +30,7 @@ libc = { workspace = true }
+ 
+ [features]
+ sqlite = [ "dep:rusqlite" ]
++spacebar = []
+ 
+ [lints]
+ workspace = true
+diff --git a/crates/runtime/src/gateway.rs b/crates/runtime/src/gateway.rs
+index 2430d26..08fd552 100644
+--- a/crates/runtime/src/gateway.rs
++++ b/crates/runtime/src/gateway.rs
+@@ -233,6 +233,14 @@ struct FrameOp {
+ 
+ #[must_use]
+ pub fn observe_send(frame_json: &str) -> SendAction {
++   #[cfg(feature = "spacebar")]
++   {
++      log_identify_payload(frame_json);
++      if let Some(rewritten) = strip_spacebar_identify_keys(frame_json) {
++         log::info!("gateway send: identify qos_token stripped");
++         return SendAction::Replace(rewritten);
++      }
++   }
+    if SEND_HOOK_COUNT.load(Ordering::Acquire) == 0 || IN_JS.get() {
+       return SendAction::Pass;
+    }
+@@ -754,3 +762,304 @@ fn run_js<T>(
+       },
+    }
+ }
++
++/// Logs the first IDENTIFY once with every secret value redacted, so the
++/// payload can be replayed against the instance byte for byte. Only `token`
++/// and `qos_token` carry credentials; every other value is kept as-is.
++#[cfg(feature = "spacebar")]
++fn log_identify_payload(frame_json: &str) {
++   static LOGGED: AtomicBool = AtomicBool::new(false);
++   if LOGGED.swap(true, Ordering::Relaxed) {
++      return;
++   }
++   let Ok(mut value) = serde_json::from_str::<serde_json::Value>(frame_json) else {
++      return;
++   };
++   let Some(data) = value.get_mut("d").and_then(serde_json::Value::as_object_mut) else {
++      return;
++   };
++   let redact = |v: &mut serde_json::Value| {
++      if let Some(s) = v.as_str() {
++         *v = serde_json::Value::String(format!("<redacted str {}>", s.len()));
++      }
++   };
++   if let Some(token) = data.get_mut("token") {
++      redact(token);
++   }
++   if let Some(qos) = data.get_mut("qos_token") {
++      redact(qos);
++   }
++   log::info!("gateway send: identify payload {value}");
++}
++
++/// Drops IDENTIFY keys the Spacebar instance refuses. Its `IdentifySchema`
++/// object has no `qos_token` even though the TypeScript interface does, and an
++/// unknown top-level key closes the socket with 4002, which the client reports
++/// as `AuthFailed` right after HELLO.
++#[cfg(feature = "spacebar")]
++fn strip_spacebar_identify_keys(frame_json: &str) -> Option<String> {
++   let Ok(mut value) = serde_json::from_str::<serde_json::Value>(frame_json) else {
++      return None;
++   };
++   if value.get("op").and_then(serde_json::Value::as_i64) != Some(2) {
++      return None;
++   }
++   let data = value.get_mut("d").and_then(serde_json::Value::as_object_mut)?;
++   if data.remove("qos_token").is_none() {
++      return None;
++   }
++   serde_json::to_string(&value).ok()
++}
++
++/// Patches a Spacebar READY's JSON for fields Phoenix's decoder needs typed:
++/// every `"key":null` pair is blanked so serde reads the field as absent, and a
++/// numeric `end_time` member is dropped because Discord's schema reads an
++/// RFC 3339 string there. The result keeps the input's byte length, so spans
++/// the session recorded into the original still line up.
++#[cfg(feature = "spacebar")]
++pub fn spacebar_fill_ready(text: &str) -> Option<String> {
++   let src = text.as_bytes();
++   let mut out = src.to_vec();
++   let mut changed = false;
++   let mut i = 0usize;
++   while i + 6 <= out.len() {
++      if &out[i..i + 6] == b"\":null" {
++         // i is the key's closing quote. Walk back to its opening quote.
++         let mut start = i;
++         if start == 0 {
++            i += 1;
++            continue;
++         }
++         start -= 1;
++         while start > 0 && out[start - 1] != b'"' {
++            start -= 1;
++         }
++         if start > 0 {
++            start -= 1;
++         }
++         // Only elide a real member: the character before `start` must be a
++         // brace, comma, or a space left by an earlier elision. Never a
++         // string's first byte.
++         let before = if start > 0 { out[start - 1] } else { b'{' };
++         if before == b'{' || before == b',' || before == b' ' {
++            i = blank_member(&mut out, start, i + 6);
++            changed = true;
++            continue;
++         }
++      }
++      i += 1;
++   }
++   // Drop numeric `end_time` members (Spacebar's unix milliseconds).
++   let mut i = 0usize;
++   while i + 10 <= out.len() {
++      if &out[i..i + 10] == b"\"end_time\"" {
++         let mut j = i + 10;
++         while j < out.len() && matches!(out[j], b' ' | b'\t') {
++            j += 1;
++         }
++         if j < out.len() && out[j] == b':' {
++            j += 1;
++            while j < out.len() && matches!(out[j], b' ' | b'\t') {
++               j += 1;
++            }
++            if j < out.len() && (out[j] == b'-' || out[j].is_ascii_digit()) {
++               let mut end = j + 1;
++               while end < out.len()
++                  && matches!(out[end], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
++               {
++                  end += 1;
++               }
++               // Only a bare number member: the value must end the member.
++               let mut after = end;
++               while after < out.len() && matches!(out[after], b' ' | b'\t' | b'\r' | b'\n') {
++                  after += 1;
++               }
++               if after < out.len() && (out[after] == b',' || out[after] == b'}') {
++                  i = blank_member(&mut out, i, end);
++                  changed = true;
++                  continue;
++               }
++            }
++         }
++      }
++      i += 1;
++   }
++   changed |= cap_private_channels(&mut out);
++   if !changed {
++      return None;
++   }
++   String::from_utf8(out).ok()
++}
++
++/// The most private channels this client's READY decoder accepts. Build
++/// 2.0.100825 still reads `private_channels` as a fixed 9-element array: a
++/// tenth makes the member's parse end early with "trailing characters" at its
++/// comma, and the whole READY fails to apply. Keep the nine with the newest
++/// `last_message_id` and blank the rest in place.
++#[cfg(feature = "spacebar")]
++const PRIVATE_CHANNELS: usize = 9;
++
++#[cfg(feature = "spacebar")]
++fn cap_private_channels(out: &mut [u8]) -> bool {
++   let key = b"\"private_channels\":[";
++   let Some(at) = find_bytes(out, key) else {
++      return false;
++   };
++   let array = at + key.len() - 1;
++   let Some(end) = matching_bracket(out, array) else {
++      return false;
++   };
++   let mut elements = Vec::<(usize, usize, u64)>::new();
++   let mut depth = 1usize;
++   let mut start = None;
++   let mut i = array + 1;
++   while i < end {
++      match out[i] {
++         b'"' => i = skip_string(out, i),
++         b'{' => {
++            if depth == 1 {
++               start = Some(i);
++            }
++            depth += 1;
++         },
++         b'}' => {
++            depth -= 1;
++            if depth == 1
++               && let Some(s) = start.take()
++            {
++               elements.push((s, i + 1, last_message_id(&out[s..=i])));
++            }
++         },
++         b'[' => depth += 1,
++         b']' => depth -= 1,
++         _ => {},
++      }
++      i += 1;
++   }
++   if elements.len() <= PRIVATE_CHANNELS {
++      return false;
++   }
++   let mut order = (0..elements.len()).collect::<Vec<_>>();
++   order.sort_unstable_by(|&a, &b| elements[b].2.cmp(&elements[a].2).then(a.cmp(&b)));
++   let mut keep = vec![false; elements.len()];
++   for &index in order.iter().take(PRIVATE_CHANNELS) {
++      keep[index] = true;
++   }
++   let mut changed = false;
++   for (index, &(s, e, _)) in elements.iter().enumerate() {
++      if keep[index] {
++         continue;
++      }
++      let (mut from, mut to) = (s, e);
++      let mut after = e;
++      while after < end && matches!(out[after], b' ' | b'\t' | b'\r' | b'\n') {
++         after += 1;
++      }
++      if after < end && out[after] == b',' {
++         to = after + 1;
++      } else {
++         let mut before = s;
++         while before > array + 1 && matches!(out[before - 1], b' ' | b'\t' | b'\r' | b'\n') {
++            before -= 1;
++         }
++         if before > array + 1 && out[before - 1] == b',' {
++            from = before - 1;
++         }
++      }
++      for byte in &mut out[from..to] {
++         *byte = b' ';
++      }
++      changed = true;
++   }
++   changed
++}
++
++#[cfg(feature = "spacebar")]
++fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
++   haystack
++      .windows(needle.len())
++      .position(|window| window == needle)
++}
++
++/// The index of the closing quote of the string starting at `at`.
++#[cfg(feature = "spacebar")]
++fn skip_string(bytes: &[u8], at: usize) -> usize {
++   let mut i = at + 1;
++   while i < bytes.len() {
++      match bytes[i] {
++         b'\\' => i += 2,
++         b'"' => return i,
++         _ => i += 1,
++      }
++   }
++   i
++}
++
++#[cfg(feature = "spacebar")]
++fn matching_bracket(bytes: &[u8], at: usize) -> Option<usize> {
++   let mut depth = 0usize;
++   let mut i = at;
++   while i < bytes.len() {
++      match bytes[i] {
++         b'"' => i = skip_string(bytes, i),
++         b'[' => depth += 1,
++         b']' => {
++            depth -= 1;
++            if depth == 0 {
++               return Some(i);
++            }
++         },
++         _ => {},
++      }
++      i += 1;
++   }
++   None
++}
++
++#[cfg(feature = "spacebar")]
++fn last_message_id(element: &[u8]) -> u64 {
++   let key = b"\"last_message_id\":\"";
++   let Some(at) = find_bytes(element, key) else {
++      return 0;
++   };
++   let mut value = 0u64;
++   let mut i = at + key.len();
++   while i < element.len() && element[i].is_ascii_digit() {
++      value = value
++         .saturating_mul(10)
++         .saturating_add(u64::from(element[i] - b'0'));
++      i += 1;
++   }
++   value
++}
++
++/// Blanks the member at `start` (the key's opening quote) through `value_end`
++/// with spaces, taking the separating comma on whichever side the member has.
++/// Returns the index to resume scanning at.
++#[cfg(feature = "spacebar")]
++fn blank_member(out: &mut [u8], start: usize, value_end: usize) -> usize {
++   let mut end = value_end;
++   let had_comma = end < out.len() && out[end] == b',';
++   if had_comma {
++      end += 1;
++   }
++   // Last member (no trailing comma): blank the comma that separates it from
++   // the previous member, skipping spaces left by earlier elisions, or the
++   // object would end in a trailing comma.
++   let mut from = start;
++   if !had_comma {
++      let mut j = start;
++      while j > 0 && out[j - 1] == b' ' {
++         j -= 1;
++      }
++      from = if j > 0 && out[j - 1] == b',' {
++         j - 1
++      } else {
++         j
++      };
++   }
++   for byte in &mut out[from..end] {
++      *byte = b' ';
++   }
++   end
++}
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 9200a81..545599b 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -1526,6 +1526,22 @@ pub const LOCATORS: &[Locator] = &[
+          ))
+       },
+    },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "ready session",
++      families: DESKTOP,
++      run:      |ix| {
++         let parse = ready_parse(ix)?;
++         let session = ready::ready_session(ix, &parse)?;
++         Ok(format!(
++            "{} (kind +{:#x} = {}, raw +{:#x})",
++            hookable(ix, session.func)?,
++            session.kind,
++            session.raw_kind,
++            session.raw
++         ))
++      },
++   },
+    #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
+    Locator {
+       name:     "resolve font",
+diff --git a/crates/sigs/src/locate/ready.rs b/crates/sigs/src/locate/ready.rs
+index e85dcb2..86c8f47 100644
+--- a/crates/sigs/src/locate/ready.rs
++++ b/crates/sigs/src/locate/ready.rs
+@@ -127,3 +127,91 @@ fn stores_text(func: &Func<'_>, ptr: Reg, len: Reg) -> bool {
+       .iter()
+       .any(|&(value, base, offset)| value == ptr && stored.contains(&(len, base, offset + 8)))
+ }
++
++/// Phoenix's session READY handler, `fn(out, payload) -> out`, which owns the
++/// gateway payload and parses READY itself, past the registry.
++#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
++pub struct ReadySession {
++   pub func:     usize,
++   /// The payload's kind byte, and the kind whose READY is parsed from the raw
++   /// text. Other kinds carry the gateway's own parse of it.
++   pub kind:     usize,
++   pub raw_kind: u8,
++   /// The raw text's pointer and length.
++   pub raw:      usize,
++   pub raw_len:  usize,
++}
++
++/// The caller of [`ready_parse`] that opens by checking the payload's kind
++/// byte, then loads the raw text's pointer and length from it.
++pub fn ready_session(ix: &Index<'_>, parse: &Func<'_>) -> Found<ReadySession> {
++   let payload = ix.isa.slot_arg(0).ok_or("no payload argument register")?;
++   let found = parse
++      .callers()
++      .iter()
++      .filter_map(|func| session_reads(ix, func, payload))
++      .collect::<Vec<_>>();
++   crate::one("READY session", &found)
++}
++
++/// The kind check and raw text loads `func` makes from `payload` as it opens.
++fn session_reads(ix: &Index<'_>, func: &Func<'_>, payload: Reg) -> Option<ReadySession> {
++   let mut byte = None::<(Reg, isize)>;
++   let mut check = None::<(isize, u64)>;
++   let mut words = Vec::<isize>::new();
++   flow::follow(ix.isa, &func.head(HEAD), payload, |step, holds| {
++      match (step.op, check) {
++         (
++            Op::CmpMem {
++               base,
++               offset,
++               size: 1,
++               value,
++            },
++            None,
++         ) if holds(base) => check = Some((offset, value)),
++         (
++            Op::Load {
++               reg,
++               base,
++               offset,
++               size: 1,
++            },
++            None,
++         ) if holds(base) => byte = Some((reg, offset)),
++         (Op::Cmp { reg, value }, None) => {
++            check = byte
++               .filter(|&(loaded, _)| loaded == reg)
++               .map(|(_, offset)| (offset, value));
++         },
++         (
++            Op::Load {
++               base,
++               offset,
++               size: 8,
++               ..
++            },
++            Some(_),
++         ) if holds(base) => words.push(offset),
++         (
++            Op::LoadPair {
++               base,
++               offset,
++               size: 8,
++               ..
++            },
++            Some(_),
++         ) if holds(base) => words.extend([offset, offset + 8]),
++         _ => {},
++      }
++   });
++   let (kind, raw_kind) = check?;
++   let raw = *words.iter().find(|&&word| words.contains(&(word + 8)))?;
++   Some(ReadySession {
++      func:     func.start,
++      kind:     usize::try_from(kind).ok()?,
++      raw_kind: u8::try_from(raw_kind).ok()?,
++      raw:      usize::try_from(raw).ok()?,
++      raw_len:  usize::try_from(raw + 8).ok()?,
++   })
++}

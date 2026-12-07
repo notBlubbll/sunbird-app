@@ -1,76 +1,84 @@
 # Desktop (Windows)
 
-Windows build of Sunbird that points Phoenix at a Spacebar instance.
+Windows build of Sunbird that points Phoenix at a Spacebar instance. The
+current target is the nightly Phoenix build **2.0.100825** (package
+2.0.100825, `DiscordDevelopment.exe`).
 
-Status: working on Phoenix desktop build 2498 (`native_build_number=2498`,
-`client_build_number=678271`). Desktop is where the redirect was proven first,
-because the client has DevTools (`Ctrl+Shift+I`), Sunbird's debug shell
-(`http://127.0.0.1:4242`) and a readable console.
+Status: the client loads, signs in, and hydrates guilds and friends. The
+gateway relay reads Spacebar's uncompressed stream and fixes READY before
+Phoenix parses it. Two issues remain: Spacebar still closes the gateway with
+4002 shortly after READY in some sessions, so the client reconnects, and the
+nightly build's READY decoder reads `private_channels` as a fixed nine-element
+array, so the relay has to keep only nine DMs.
 
-## How Sunbird runs here
+## How it runs
 
-Phoenix loads nothing from its own directory: the exe sets
-`DependentLoadFlags = LOAD_LIBRARY_SEARCH_SYSTEM32` and enables Control Flow
-Guard, so a DLL planted beside it is never found and an added static import
-descriptor is skipped by the loader. The route that works is an entry-point stub
-in the exe itself:
+Three pieces make it work:
 
-- `scripts/entrypatch.py` clears CFG (the `GUARD_CF` bit in `DllCharacteristics`
-  and `GuardFlags` in the load config), writes a small stub into the `int3`
-  padding at the end of `.text`, and repoints `AddressOfEntryPoint` at it.
-- The stub calls `LoadLibraryA` through Discord's own
-  `KERNEL32!LoadLibraryA` IAT slot, then jumps to the original entry point. The
-  loader is fully initialized by the entry point, so this is the earliest place a
-  new DLL can be mapped; a TLS callback runs too early and dies there.
-- `phoenix.dll` (`crates/loader`) then opens the access gate and hooks the client
-  from before its first instruction. Plugins, settings and the debug shell come
-  from the same runtime as Android.
+1. **Entry-point stub** (`scripts/entrypatch.py`). Phoenix ignores DLLs beside
+   its exe (`DependentLoadFlags = LOAD_LIBRARY_SEARCH_SYSTEM32`, Control Flow
+   Guard on), so the exe's `AddressOfEntryPoint` is redirected to a stub in a
+   new `.sun` section. The stub clears CFG, loads `phoenix.dll`, holds the main
+   thread for five seconds so the loader's hooks install before Phoenix's first
+   HTTP and gateway calls, then jumps to the original entry point.
+2. **Gateway relay** (`crates/runtime-desktop/src/relay.rs` in the patch). The
+   exe's compiled gateway constant is rewritten to `ws://127.0.0.1:8099/g`.
+   The relay connects to `wss://gateway.rory.server.spacebar.chat`, asks for an
+   uncompressed stream, and fixes every dispatch before Phoenix sees it.
+3. **Spacebar sanitizer** (`relay/sanitise.rs`). It trims IDENTIFY and presence
+   to Spacebar's schema (`qos_token` and `client_state` out), and repairs READY:
+   guild `version` strings to numbers, negative AFK timeouts, null voice and
+   relationship flags, avatar-decoration SKU ids, numeric
+   `mute_config.end_time`, and the nine-element `private_channels` cap.
 
-## What has to be redirected
-
-The desktop client reaches the network through two paths, and both are hooked
-from `crates/runtime-desktop`:
-
-1. **HTTP transport** (`crates/runtime-desktop/src/discord.rs`): the client's
-   REST calls. Rewritten to `https://api.rory.server.spacebar.chat/api/v9`, with
-   CDN requests on `https://cdn.rory.server.spacebar.chat`.
-2. **Gateway websocket**: not part of the HTTP transport, so the client's gateway
-   registry and its send/receive slots are hooked instead of the socket open.
-
-Verified on this build: `phoenix.dll` loads, writes its
-`%TEMP%\sunbird-hook-<pid>.txt` marker and logs `access gate: open`; the gateway
-registry is hooked (93 events) and the send/receive slots are hooked with zero
-hook failures; the account hydrates, with the avatar served from the CDN.
-
-## How to run (Windows)
-
-From `desktop/scripts`:
-
-```bat
-start-desktop.bat
-```
-
-which runs `python launch.py`. `launch.py` patches
-`%LOCALAPPDATA%\DiscordPhoenix\app\Discord.exe` from the pristine backup
-(`Discord.exe.orig`) whenever the entry point is not the one it recorded in
-`patched-entry.txt`, then starts the client with `SUNBIRD_DEVTOOLS=1`. Run it
-again after a Discord update: a fresh `Discord.exe` is detected and re-patched
-from the backup. The stub RVA and the `LoadLibraryA` import index are recomputed
-on every patch, so a build bump relocates the stub by itself; the locator cache
-at `%LOCALAPPDATA%\DiscordPhoenix\sunbird\locators.json` regenerates the same way.
-
-Requires Python 3 on `PATH`, and a copy of `phoenix.dll` in the app directory
-(the stub passes its full path, since the app-directory search path is off).
+The HTTP side is still `crates/runtime-desktop/src/discord.rs`: API requests go
+to `https://api.rory.server.spacebar.chat/api/v9`, CDN requests to
+`https://cdn.rory.server.spacebar.chat`. The IAT calls for the stub come from
+Discord's own `KERNEL32` import table, so no fixed import index is stored.
 
 ## Building
 
-Build `phoenix.dll` with the host toolchain (no NDK needed):
+Apply `patches/spacebar-relay.patch` to a checkout of
+`sunbird-tools/sunbird`'s `prerelease` branch, then build `phoenix.dll`:
 
 ```powershell
-cargo +1.99.0-x86_64-pc-windows-gnu build --release -p phoenix-loader -p phoenix-inject
+git clone https://github.com/sunbird-tools/sunbird
+cd sunbird
+git checkout prerelease
+git apply ..\desktop\patches\spacebar-relay.patch
+$env:RUSTC_WRAPPER = ""
+cargo +1.99.0-x86_64-pc-windows-gnu build --release --target x86_64-pc-windows-gnu --features phoenix-loader/spacebar -p phoenix-loader
 ```
 
-`scripts/build.ps1` wraps this once the patch set exists.
+The patch adds the relay, the sanitizer, the `spacebar` feature on the loader,
+runtime and runtime-desktop crates, the HTTP redirect, and the onboarding
+patch-error suppression.
+
+## Running
+
+Put the nightly package's `files/` directory wherever you like (for example
+`%LOCALAPPDATA%\DiscordPhoenix\app` with `DiscordDevelopment.exe`), then copy
+`phoenix.dll` into that directory and run:
+
+```bat
+scripts\start-desktop.bat "C:\path\to\app"
+```
+
+`launch.py` keeps a pristine `DiscordDevelopment.exe.orig`, runs
+`entrypatch.py` from it on every start, copies `phoenix.dll` from this folder if
+present, and starts the client with `SUNBIRD_DEVTOOLS=1`. The relay binds
+`127.0.0.1:8099` before the client connects; the debug shell stays on 4242.
+
+Requires Python 3 on `PATH`. Do not commit `fresh-token.json`, logs, or any
+capture from the client: they contain the account token and private data.
+
+## Known limits
+
+- Spacebar's gateway can close with `4002` after READY; the client then
+  reconnects and resends a fresh READY.
+- Only nine private channels survive the nightly decoder. The relay keeps the
+  nine with the newest `last_message_id`.
+- Voice and Go Live are not bridged by this pared-down relay.
 
 ## License
 

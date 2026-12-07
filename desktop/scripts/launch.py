@@ -1,48 +1,45 @@
-"""Launcher: patches Discord.exe with the phoenix.dll entry-point stub if
-needed, then starts the client.
+"""Patch the nightly Phoenix executable and start it with phoenix.dll.
 
-An update replaces Discord.exe with a fresh, unpatched copy. This detects that
-(the entry point no longer matches the one we patched in), refreshes the
-pristine backup, re-patches, and starts the client - so updates are handled by
-just running this again.
+Usage: python launch.py [app-dir]
 
-Usage: python launch.py
+`app-dir` defaults to %LOCALAPPDATA%\\DiscordPhoenix\\app. The executable is
+`DiscordDevelopment.exe` when present (the 2.0.100825 package), else
+`Discord.exe`. The pristine copy is kept as `<exe>.orig`, and the exe is patched
+from it on every start so the `.sun` stub section is never applied twice.
 """
-import os, shutil, struct, subprocess, sys
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-APP = os.path.join(os.environ["LOCALAPPDATA"], "DiscordPhoenix", "app")
-EXE = os.path.join(APP, "Discord.exe")
-PRISTINE = os.path.join(APP, "Discord.exe.orig")
-EP_FILE = os.path.join(HERE, "patched-entry.txt")
+HERE = Path(__file__).resolve().parent
+APP = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(os.environ["LOCALAPPDATA"]) / "DiscordPhoenix" / "app"
 
-def entry_rva(path):
-    with open(path, "rb") as f:
-        data = f.read(0x400)
-    e = struct.unpack_from("<I", data, 0x3C)[0]
-    return struct.unpack_from("<I", data, e + 24 + 16)[0]
+exe = None
+for name in ("DiscordDevelopment.exe", "Discord.exe"):
+    candidate = APP / name
+    if candidate.exists():
+        exe = candidate
+        break
+if exe is None:
+    raise SystemExit(f"no DiscordDevelopment.exe or Discord.exe in {APP}")
 
-def patch():
-    subprocess.run([sys.executable, os.path.join(HERE, "entrypatch.py"), PRISTINE, EXE], check=True)
-    # The patched entry point is the stub's RVA: record it so the next launch can
-    # tell an already-patched exe from a fresh one.
-    with open(EP_FILE, "w") as f:
-        f.write(f"{entry_rva(EXE):#x}\n")
+orig = exe.with_name(exe.name + ".orig")
+if not orig.exists():
+    shutil.copy2(exe, orig)
+    print(f"backed up {exe.name} to {orig.name}")
 
-patched_ep = None
-if os.path.exists(EP_FILE):
-    patched_ep = int(open(EP_FILE).read().strip(), 16)
+subprocess.run(
+    [sys.executable, str(HERE / "entrypatch.py"), str(orig), str(exe), "phoenix.dll"],
+    check=True,
+)
 
-if patched_ep is not None and entry_rva(EXE) == patched_ep:
-    print("Discord.exe is already patched - starting it")
-elif os.path.exists(PRISTINE):
-    print("Discord.exe changed (update?) - re-patching from the pristine backup")
-    patch()
-else:
-    print("First run - backing up the stock Discord.exe and patching it")
-    shutil.copy2(EXE, PRISTINE)
-    patch()
+dll = HERE.parent / "phoenix.dll"
+if dll.exists():
+    shutil.copy2(dll, APP / "phoenix.dll")
+    print(f"installed {dll}")
 
-env = dict(os.environ, SUNBIRD_DEVTOOLS="1")
-subprocess.Popen([EXE], cwd=APP, env=env)
-print("started")
+env = dict(os.environ, SUNBIRD_DEVTOOLS="1", DISCORD_DESKTOP_MALLOC_REEXEC="1")
+subprocess.Popen([str(exe)], cwd=str(APP), env=env)
+print(f"started {exe}")
