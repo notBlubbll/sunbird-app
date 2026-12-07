@@ -29,14 +29,17 @@ Three pieces make it work:
    to Spacebar's schema (`qos_token` and `client_state` out), and repairs READY:
    guild `version` strings to numbers, negative AFK timeouts, null voice and
    relationship flags, avatar-decoration SKU ids, numeric
-   `mute_config.end_time`, and the nine-element `private_channels` cap.
+   `mute_config.end_time`, and the nine-element `private_channels` cap. Presence
+   activities are cleared: Spacebar's validator turns the client's epoch-ms
+   activity timestamps into BigInt, and its Postgres driver then cannot
+   serialize them.
 
 The relay also drops `user_settings_proto` from READY. Spacebar's copy does not
 carry the coachmark dismissals the client stores locally, so applying it brings
 Phoenix's "new feature" cards (Bookmarks, profile privacy) back on every
 connection. The onboarding welcome modal is skipped entirely under the
-`spacebar` feature. Outbound voice frames are filtered too: the new voice-init
-op 41 is dropped and voice-state op 4 is trimmed to the fields Spacebar accepts.
+`spacebar` feature. Outbound voice and QoS ops 4, 5, 40 and 41 are dropped
+before they reach Spacebar, which implements none of them.
 
 The HTTP side is still `crates/runtime-desktop/src/discord.rs`: API requests go
 to `https://api.rory.server.spacebar.chat/api/v9`, CDN requests to

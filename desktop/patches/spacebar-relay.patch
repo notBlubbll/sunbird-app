@@ -595,10 +595,10 @@ index 7f06ec7..bf57e43 100644
 +}
 diff --git a/crates/runtime-desktop/src/relay.rs b/crates/runtime-desktop/src/relay.rs
 new file mode 100644
-index 0000000..b9dea0d
+index 0000000..004f0df
 --- /dev/null
 +++ b/crates/runtime-desktop/src/relay.rs
-@@ -0,0 +1,400 @@
+@@ -0,0 +1,373 @@
 +//! The gateway relay. Phoenix has one gateway URL for every account, so it
 +//! points at this local socket, which connects to the Spacebar instance and
 +//! reads its gateway uncompressed so READY can be fixed up for Phoenix.
@@ -933,23 +933,14 @@ index 0000000..b9dea0d
 +   }
 +}
 +
-+/// A Spacebar-safe copy of a text frame from Phoenix. Frames Spacebar's schema
-+/// does not know are dropped: 41 is the new voice-init op, and 4's
-+/// `preferred_regions` field is rejected.
++/// A Spacebar-safe copy of a text frame from Phoenix. Voice and QoS ops the
++/// instance does not implement are dropped before they reach it.
 +fn trimmed(message: Message) -> Option<Message> {
 +   match message {
 +      Message::Text(bytes) => {
-+         match op_of(&bytes) {
-+            Some(41) => {
-+               log::info!("relay: dropping voice-init op 41 for Spacebar");
-+               return None;
-+            },
-+            Some(4) => {
-+               if let Some(trimmed) = voice(&bytes) {
-+                  return Some(Message::Text(trimmed));
-+               }
-+            },
-+            _ => {},
++         if let Some(op @ (4 | 5 | 40 | 41)) = op_of(&bytes) {
++            log::info!("relay: dropping op {op} for Spacebar");
++            return None;
 +         }
 +         Some(Message::Text(
 +            sanitise::sanitise(&bytes, true).unwrap_or(bytes),
@@ -962,24 +953,6 @@ index 0000000..b9dea0d
 +fn op_of(bytes: &[u8]) -> Option<u8> {
 +   let value = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
 +   u8::try_from(value.get("op")?.as_u64()?).ok()
-+}
-+
-+fn voice(bytes: &[u8]) -> Option<Vec<u8>> {
-+   let mut value = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
-+   let data = value.get_mut("d")?.as_object_mut()?;
-+   data.retain(|key, _| {
-+      matches!(
-+         key.as_str(),
-+         "guild_id"
-+            | "channel_id"
-+            | "self_mute"
-+            | "self_deaf"
-+            | "self_video"
-+            | "self_stream"
-+            | "request_to_speak_timestamp"
-+      )
-+   });
-+   serde_json::to_vec(&value).ok()
 +}
 +
 +/// The query without its compression, so the relay can read and fix what
@@ -1001,10 +974,10 @@ index 0000000..b9dea0d
 +}
 diff --git a/crates/runtime-desktop/src/relay/sanitise.rs b/crates/runtime-desktop/src/relay/sanitise.rs
 new file mode 100644
-index 0000000..2e5157a
+index 0000000..568e339
 --- /dev/null
 +++ b/crates/runtime-desktop/src/relay/sanitise.rs
-@@ -0,0 +1,389 @@
+@@ -0,0 +1,393 @@
 +//! Trims identify (op 2) and presence (op 3) payloads to what Spacebar's
 +//! schemas accept. Stricter servers such as Harmony close the gateway on any
 +//! key Discord added after them, and Phoenix sends plenty.
@@ -1136,6 +1109,10 @@ index 0000000..2e5157a
 +   let Some(Value::Array(mut activities)) = value.remove("activities") else {
 +      return None;
 +   };
++   // Spacebar's activity validator takes the epoch-ms timestamps the client
++   // sends as BigInt, then its Postgres driver fails to serialize them. Drop
++   // activities entirely; the status and afk fields are what it needs.
++   activities.clear();
 +   if !shown {
 +      activities.clear();
 +   }
