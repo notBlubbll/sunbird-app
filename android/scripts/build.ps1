@@ -30,7 +30,7 @@ $clangVer = (Get-ChildItem "$env:ANDROID_NDK_HOME/toolchains/llvm/prebuilt/windo
    Select-Object -First 1).Name
 [Environment]::SetEnvironmentVariable(
    "BINDGEN_EXTRA_CLANG_ARGS_aarch64-linux-android",
-   "--target=aarch64-linux-android28 --sysroot=$env:ANDROID_NDK_HOME/toolchains/llvm/prebuilt/windows-x86_64/sysroot -isystem $env:ANDROID_NDK_HOME/toolchains/llvm/prebuilt/windows-x86_64/lib/clang/$clangVer/include",
+   "--target=aarch64-linux-android28 --sysroot=$env:ANDROID_NDK_HOME/toolchains/llvm/prebuilt/windows-x86_64/sysroot -isystem $env:ANDROID_NDK_HOME/toolchains/llvm/prebuilt/windows-x86_64/lib/clang/$clangVer/include -resource-dir=$env:ANDROID_NDK_HOME/toolchains/llvm/prebuilt/windows-x86_64/lib/clang/$clangVer",
    "Process"
 )
 

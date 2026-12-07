@@ -1,4 +1,4 @@
-# sunbird-apk
+﻿# sunbird-apk
 
 A build of [Sunbird](https://github.com/sunbird-tools/sunbird) that talks to a
 [Spacebar](https://spacebar.chat) instance instead of Discord, packaged as a
@@ -46,7 +46,9 @@ Requirements (Windows, as used here):
 - Rust `1.99.0-x86_64-pc-windows-gnu` plus the `aarch64-linux-android` target
 - `cargo-ndk`
 - Android NDK r26d at `C:\Android\android-ndk-r26d`
-- `libclang` (e.g. `pip install libclang`), path in `LIBCLANG_PATH`
+- `libclang` **17.0.6** (matching NDK r26's clang 17), e.g.
+  `pip install libclang==17.0.6`, path in `LIBCLANG_PATH`; the build script
+  passes `-resource-dir` so bindgen does not pick up a newer host LLVM
 - a JDK and an Android SDK with a platform and build-tools for `apksigner` if
   you verify signatures yourself
 - Node.js (for nothing in this patch set, but Sunbird's tooling expects it)
@@ -115,3 +117,4 @@ The patch set applies to Sunbird, which is EUPL-1.2. This repository is a
 derivative work under the same license; see `LICENSE`.
 
 Not affiliated with Discord or Spacebar.
+
