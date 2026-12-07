@@ -34,7 +34,7 @@ API versions are *not* one of the differences: Spacebar mounts `/api/v6` through
 `/api/v10` (and unversioned `/api`) on the same router, so v9 and v10 paths are
 the same endpoints. The gateway is the strict half of the pair and accepts only
 `version=8`. Details in
-[`spacebar-incompatibilities.md` Â§6](android/docs/spacebar-incompatibilities.md#1-api-versions-v6-through-v10-are-all-supported).
+[`spacebar-incompatibilities.md` sections 1-2](android/docs/spacebar-incompatibilities.md#1-api-versions-v6-through-v10-are-all-supported).
 
 ## Repository layout
 
