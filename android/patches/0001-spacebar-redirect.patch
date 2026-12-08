@@ -282,7 +282,7 @@ index 60f0e10..da1591d 100644
  
  /// A guest-to-host UI batch without its 4 zero bytes, and the lock to hold
 diff --git a/crates/runtime-mobile/src/discord.rs b/crates/runtime-mobile/src/discord.rs
-index 7a607b8..eac531d 100644
+index 7a607b8..32ca8d4 100644
 --- a/crates/runtime-mobile/src/discord.rs
 +++ b/crates/runtime-mobile/src/discord.rs
 @@ -16,8 +16,10 @@ use std::{
@@ -304,7 +304,7 @@ index 7a607b8..eac531d 100644
  };
  use serde::Deserialize;
  
-@@ -109,6 +112,332 @@ impl Numbers {
+@@ -109,6 +112,436 @@ impl Numbers {
  /// Far above the counter Phoenix numbers its own requests with.
  const FIRST_ID: i32 = 0x5000_0000;
  
@@ -348,6 +348,15 @@ index 7a607b8..eac531d 100644
 +/// rejects, so this query keeps only the keys the server honours.
 +const SPACEBAR_GATEWAY: &str = "wss://gateway.rory.server.spacebar.chat:443/?version=8&encoding=json";
 +
++/// Rewrites a Discord CDN URL to this build's Spacebar CDN, or `None` when
++/// the URL is not one of the CDN hosts.
++pub(crate) fn spacebar_cdn_url(url: &str) -> Option<String> {
++   let after = |host: &str| url.strip_prefix(host).map(str::to_owned);
++   after("https://cdn.discordapp.com")
++      .or_else(|| after("https://media.discordapp.net"))
++      .map(|path| format!("{SPACEBAR_CDN}{path}"))
++}
++
 +/// Rewrites one of Discord's own URLs to this build's Spacebar instance, or
 +/// `None` when the URL needs no change.
 +fn spacebar_url(url: &str) -> Option<String> {
@@ -360,8 +369,8 @@ index 7a607b8..eac531d 100644
 +   {
 +      return Some(format!("{SPACEBAR_API}{path}"));
 +   }
-+   if let Some(path) = after("https://cdn.discordapp.com").or_else(|| after("https://media.discordapp.net")) {
-+      return Some(format!("{SPACEBAR_CDN}{path}"));
++   if let Some(url) = spacebar_cdn_url(url) {
++      return Some(url);
 +   }
 +   if url.starts_with("wss://gateway.discord.gg") {
 +      return Some(SPACEBAR_GATEWAY.to_owned());
@@ -373,6 +382,101 @@ index 7a607b8..eac531d 100644
 +      return Some("wss://remote-auth.invalid/".to_owned());
 +   }
 +   None
++}
++
++/// Whether `method` and `url` are a message create request.
++#[cfg(feature = "spacebar")]
++fn is_message_post(method: &str, url: &str) -> bool {
++   method == "POST"
++      && url
++         .split('?')
++         .next()
++         .is_some_and(|path| path.contains("/channels/") && path.ends_with("/messages"))
++}
++
++/// Keeps the attachment fields Spacebar's schema accepts. The client sends the
++/// whole Discord attachment object, including fields the schema rejects.
++#[cfg(feature = "spacebar")]
++fn sanitise_attachment(value: &serde_json::Value) -> Option<serde_json::Value> {
++   let object = value.as_object()?;
++   let mut out = serde_json::Map::new();
++   for key in ["id", "filename", "uploaded_filename", "description"] {
++      if let Some(text) = object.get(key).and_then(serde_json::Value::as_str) {
++         out.insert(key.to_owned(), serde_json::Value::String(text.to_owned()));
++      }
++   }
++   (!out.is_empty()).then_some(serde_json::Value::Object(out))
++}
++
++/// Spacebar's message-create schema accepts fewer fields than Phoenix sends
++/// and types `nonce` as a string. Keep only the fields it needs, so an
++/// unknown or null field cannot fail the send.
++#[cfg(feature = "spacebar")]
++fn sanitise_message_body(body: &[u8]) -> Option<Vec<u8>> {
++   let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
++   let object = value.as_object()?;
++   let mut out = serde_json::Map::new();
++   if let Some(content) = object.get("content").and_then(serde_json::Value::as_str) {
++      out.insert("content".to_owned(), serde_json::Value::String(content.to_owned()));
++   }
++   match object.get("nonce") {
++      Some(serde_json::Value::String(nonce)) => {
++         out.insert("nonce".to_owned(), serde_json::Value::String(nonce.clone()));
++      },
++      Some(serde_json::Value::Number(nonce)) => {
++         out.insert("nonce".to_owned(), serde_json::Value::String(nonce.to_string()));
++      },
++      _ => {},
++   }
++   if object.get("tts").and_then(serde_json::Value::as_bool) == Some(true) {
++      out.insert("tts".to_owned(), serde_json::Value::Bool(true));
++   }
++   if let Some(serde_json::Value::Object(reference)) = object.get("message_reference")
++      && let (Some(message_id), Some(channel_id)) = (
++         reference.get("message_id").and_then(serde_json::Value::as_str),
++         reference.get("channel_id").and_then(serde_json::Value::as_str),
++      )
++   {
++      let mut reference_out = serde_json::Map::new();
++      reference_out.insert(
++         "message_id".to_owned(),
++         serde_json::Value::String(message_id.to_owned()),
++      );
++      reference_out.insert(
++         "channel_id".to_owned(),
++         serde_json::Value::String(channel_id.to_owned()),
++      );
++      out.insert(
++         "message_reference".to_owned(),
++         serde_json::Value::Object(reference_out),
++      );
++   }
++   for key in ["allowed_mentions", "embeds", "components", "sticker_ids", "attachments"] {
++      let Some(value) = object.get(key) else {
++         continue;
++      };
++      let value = if key == "attachments" {
++         let Some(items) = value.as_array() else {
++            continue;
++         };
++         let items = items.iter().filter_map(sanitise_attachment).collect::<Vec<_>>();
++         if items.is_empty() {
++            continue;
++         }
++         serde_json::Value::Array(items)
++      } else {
++         match value {
++            serde_json::Value::Array(items) if items.is_empty() => continue,
++            serde_json::Value::Object(fields) if fields.is_empty() => continue,
++            serde_json::Value::Null => continue,
++            _ => value.clone(),
++         }
++      };
++      out.insert(key.to_owned(), value);
++   }
++   let out = serde_json::Value::Object(out);
++   let bytes = serde_json::to_vec(&out).ok()?;
++   (bytes.as_slice() != body).then_some(bytes)
 +}
 +
 +/// Rewrites Discord's own URLs to this build's Spacebar instance wherever they
@@ -637,7 +741,7 @@ index 7a607b8..eac531d 100644
  /// A plugin waiting for the user to authorize `client_id` in Phoenix's
  /// authorize screen, and Phoenix's request id once it sends the authorization.
  struct Authorizing {
-@@ -197,10 +526,39 @@ pub fn intercept_call(frame: &[u8]) -> Action {
+@@ -197,29 +630,70 @@ pub fn intercept_call(frame: &[u8]) -> Action {
     ) else {
        return Action::Pass;
     };
@@ -673,12 +777,61 @@ index 7a607b8..eac531d 100644
 +   }
     observe_call(&call, keys, &method, &url);
     let headers = headers(&call.args, keys.headers);
-    match observe_request(&method, &url, &headers, &call.body).now_or_pass() {
-+      RequestAction::Pass if changed => Action::Replace(call.encode()),
-       RequestAction::Pass => Action::Pass,
-       RequestAction::Drop => Action::Drop,
-       RequestAction::Replace(body) => {
-@@ -256,6 +614,23 @@ pub fn filter(bytes: &[u8]) -> Action {
+-   match observe_request(&method, &url, &headers, &call.body).now_or_pass() {
+-      RequestAction::Pass => Action::Pass,
+-      RequestAction::Drop => Action::Drop,
+-      RequestAction::Replace(body) => {
+-         call.body = body;
+-         // Drop any stale content-length header so `OkHttp` uses the new body
+-         // length.
+-         if let Value::Obj(ref mut fields) = call.args {
+-            for (key, value) in fields.iter_mut() {
+-               if *key == keys.headers
+-                  && let Value::Arr(pairs) = value
+-               {
+-                  pairs.retain(|pair| {
+-                     !matches!(pair, Value::Arr(parts) if matches!(parts.first(), Some(Value::Str(name)) if name.eq_ignore_ascii_case("content-length")))
+-                  });
+-               }
++   let observed = observe_request(&method, &url, &headers, &call.body).now_or_pass();
++   let mut body = match observed {
++      RequestAction::Pass => None,
++      RequestAction::Drop => return Action::Drop,
++      RequestAction::Replace(body) => Some(body),
++   };
++   #[cfg(feature = "spacebar")]
++   if is_message_post(&method, &url) {
++      let current = body.as_deref().unwrap_or(&call.body);
++      if let Some(fixed) = sanitise_message_body(current) {
++         body = Some(fixed);
++      }
++   }
++   if let Some(body) = body {
++      call.body = body;
++      // Drop any stale content-length header so `OkHttp` uses the new body
++      // length.
++      if let Value::Obj(ref mut fields) = call.args {
++         for (key, value) in fields.iter_mut() {
++            if *key == keys.headers
++               && let Value::Arr(pairs) = value
++            {
++               pairs.retain(|pair| {
++                  !matches!(pair, Value::Arr(parts) if matches!(parts.first(), Some(Value::Str(name)) if name.eq_ignore_ascii_case("content-length")))
++               });
+             }
+          }
+-         Action::Replace(call.encode())
+-      },
++      }
++      Action::Replace(call.encode())
++   } else if changed {
++      Action::Replace(call.encode())
++   } else {
++      Action::Pass
+    }
+ }
+ 
+@@ -256,6 +730,23 @@ pub fn filter(bytes: &[u8]) -> Action {
     let Some(keys) = Numbers::get() else {
        return Action::Pass;
     };
@@ -849,6 +1002,81 @@ index 9ccb43a..d8c4ad5 100644
        });
        #[cfg(target_os = "android")]
        phoenix_runtime::initial_plugins::start_downloads();
+diff --git a/crates/runtime-mobile/src/patches/sink.rs b/crates/runtime-mobile/src/patches/sink.rs
+index 9b927cf..8d9897c 100644
+--- a/crates/runtime-mobile/src/patches/sink.rs
++++ b/crates/runtime-mobile/src/patches/sink.rs
+@@ -156,6 +156,41 @@ fn track(ops: &[Op], debug: bool) {
+    }
+ }
+ 
++/// Rewrites Discord CDN image URIs in a batch to the Spacebar CDN. The image
++/// loader reads the URI straight from the op, so the host-call redirect alone
++/// leaves guild icons and Spacebar avatars pointing at Discord.
++#[cfg(feature = "spacebar")]
++fn rewrite_cdn_uris(ops: &mut [Op]) -> bool {
++   fn walk(value: &mut Value) -> bool {
++      match value {
++         Value::Str(text) => match crate::discord::spacebar_cdn_url(text) {
++            Some(url) => {
++               *text = url;
++               true
++            },
++            None => false,
++         },
++         Value::Obj(fields) => fields
++            .iter_mut()
++            .fold(false, |changed, (_, value)| changed | walk(value)),
++         Value::Arr(items) => items
++            .iter_mut()
++            .fold(false, |changed, value| changed | walk(value)),
++         _ => false,
++      }
++   }
++   let mut changed = false;
++   for op in ops {
++      let (Op::Create { props, .. } | Op::Update { props, .. }) = op else {
++         continue;
++      };
++      for (_, value) in props.iter_mut() {
++         changed |= walk(value);
++      }
++   }
++   changed
++}
++
+ pub struct PatchSink;
+ 
+ impl Sink for PatchSink {
+@@ -163,8 +198,13 @@ impl Sink for PatchSink {
+       let active = ACTIVE.load(Ordering::Acquire);
+       let debug = phoenix_runtime::remote::enabled();
+       let has_badge_uri = memmem::find(batch, b"/badge-icons/phx_u_").is_some();
++      #[cfg(feature = "spacebar")]
++      let has_cdn_uri = memmem::find(batch, b"cdn.discordapp.com").is_some()
++         || memmem::find(batch, b"media.discordapp.net").is_some();
++      #[cfg(not(feature = "spacebar"))]
++      let has_cdn_uri = false;
+       let no_haptics = crate::bridge::haptics_disabled();
+-      if !active && !GUARDING.load(Ordering::Acquire) && !has_badge_uri && !no_haptics {
++      if !active && !GUARDING.load(Ordering::Acquire) && !has_badge_uri && !has_cdn_uri && !no_haptics {
+          let root = ROOT_ID.load(Ordering::Acquire);
+          if !debug && root != 0 && memmem::find(batch, &root.to_le_bytes()).is_none() {
+             return Action::Pass;
+@@ -197,8 +237,13 @@ impl Sink for PatchSink {
+       if !active && (debug || root == 0 || memmem::find(batch, &root.to_le_bytes()).is_some()) {
+          track(&ops, debug);
+       }
++      #[cfg(feature = "spacebar")]
++      let cdn = has_cdn_uri && rewrite_cdn_uris(&mut ops);
++      #[cfg(not(feature = "spacebar"))]
++      let cdn = false;
+       let restored = restore_originals(&mut ops)
+          | (has_badge_uri && unwrap_badge_uris(&mut ops))
++         | cdn
+          | (no_haptics && phoenix_ui_mobile::strip_haptic_props(&mut ops));
+       let rewritten = if active {
+          patches().rewrite(ops, restored)
 diff --git a/crates/runtime-mobile/src/socket.rs b/crates/runtime-mobile/src/socket.rs
 index 8631035..8d12a14 100644
 --- a/crates/runtime-mobile/src/socket.rs
