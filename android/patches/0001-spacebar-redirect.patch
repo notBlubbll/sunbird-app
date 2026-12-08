@@ -228,7 +228,7 @@ index 1089686..5775881 100644
  base64            = { workspace = true }
  flub              = { workspace = true }
 diff --git a/crates/runtime-mobile/src/bridge/mod.rs b/crates/runtime-mobile/src/bridge/mod.rs
-index 60f0e10..da1591d 100644
+index 60f0e10..a13567c 100644
 --- a/crates/runtime-mobile/src/bridge/mod.rs
 +++ b/crates/runtime-mobile/src/bridge/mod.rs
 @@ -137,10 +137,11 @@ fn haptics_locks(change: impl FnOnce(&mut Vec<(u64, String)>)) {
@@ -247,7 +247,7 @@ index 60f0e10..da1591d 100644
     }
     if haptics_disabled() && crate::host::is_module(head, crate::host::Module::Haptics) {
        return Action::Drop;
-@@ -149,11 +150,29 @@ fn host_call(head: &[u8], frame: impl FnOnce() -> Vec<u8>) -> Action {
+@@ -149,11 +150,31 @@ fn host_call(head: &[u8], frame: impl FnOnce() -> Vec<u8>) -> Action {
        crate::settings::theme::set_theme(&frame());
        return Action::Pass;
     }
@@ -260,8 +260,10 @@ index 60f0e10..da1591d 100644
 +   {
 +      let bytes = frame();
 +      discord::log_ws_frame("out", &bytes);
-+      if let Action::Replace(replaced) = crate::host::rewrite_gateway_payload(&bytes) {
-+         return Action::Replace(replaced);
++      match crate::host::rewrite_gateway_payload(&bytes) {
++         Action::Replace(replaced) => return Action::Replace(replaced),
++         Action::Drop => return Action::Drop,
++         Action::Pass => {},
 +      }
 +      return if discord::wants(head) {
 +         discord::intercept_call(&bytes)
@@ -872,10 +874,10 @@ index 6dd3783..d5a0086 100644
        Ok(Some(build)) => {
           log::info!("discord update: {} is ready", build.version_code);
 diff --git a/crates/runtime-mobile/src/host.rs b/crates/runtime-mobile/src/host.rs
-index 775c9dd..e736f7e 100644
+index 775c9dd..80e2625 100644
 --- a/crates/runtime-mobile/src/host.rs
 +++ b/crates/runtime-mobile/src/host.rs
-@@ -138,6 +138,95 @@ pub fn load() -> Result<(), LoadError> {
+@@ -138,6 +138,156 @@ pub fn load() -> Result<(), LoadError> {
     Ok(())
  }
  
@@ -913,9 +915,16 @@ index 775c9dd..e736f7e 100644
 +   }
 +}
 +
++/// The last cleaned IDENTIFY body, so a reconnect can start a fresh session.
++static IDENTIFY: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
++
 +/// Removes identify keys the server's runtime schema rejects. Spacebar's
 +/// `IdentifySchema` object has no `qos_token` even though its TypeScript
 +/// interface does, and unknown top-level keys close the socket with 4002.
++///
++/// Spacebar also closes a RESUME, so a reconnect sends the cached IDENTIFY
++/// instead and gets a new READY. Without this the client reconnects every few
++/// seconds and chat stops after the first session.
 +pub fn rewrite_gateway_payload(frame: &[u8]) -> Action {
 +   let Ok(mut call) = HostCall::decode(frame) else {
 +      return Action::Pass;
@@ -923,21 +932,75 @@ index 775c9dd..e736f7e 100644
 +   let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&call.body) else {
 +      return Action::Pass;
 +   };
-+   if value.get("op").and_then(serde_json::Value::as_i64) != Some(2) {
-+      return Action::Pass;
++   match value.get("op").and_then(serde_json::Value::as_i64) {
++      Some(3) => {
++         let Some(data) = value.get_mut("d").and_then(serde_json::Value::as_object_mut) else {
++            return Action::Pass;
++         };
++         let Some(activities) = data.get_mut("activities") else {
++            return Action::Pass;
++         };
++         if !activities.as_array().is_some_and(|items| !items.is_empty()) {
++            return Action::Pass;
++         }
++         *activities = serde_json::Value::Array(Vec::new());
++         let Ok(body) = serde_json::to_vec(&value) else {
++            return Action::Pass;
++         };
++         call.body = body;
++         log::info!("bridge: presence activities cleared");
++         Action::Replace(call.encode())
++      },
++      // Spacebar closes on the voice and QoS ops the desktop relay drops.
++      Some(4 | 5 | 40 | 41) => Action::Drop,
++      Some(2) => {
++         let Some(data) = value.get_mut("d").and_then(serde_json::Value::as_object_mut) else {
++            return Action::Pass;
++         };
++         let stripped = data.remove("qos_token").is_some();
++         let Ok(body) = serde_json::to_vec(&value) else {
++            return Action::Pass;
++         };
++         *IDENTIFY
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(body.clone());
++         if !stripped {
++            return Action::Pass;
++         }
++         call.body = body;
++         log::info!("bridge: identify qos_token stripped");
++         Action::Replace(call.encode())
++      },
++      Some(6) => {
++         let Some(mut body) = IDENTIFY
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .clone()
++         else {
++            return Action::Pass;
++         };
++         // The resume carries the current token; keep it on the cached frame.
++         if let Some(token) = value
++            .get("d")
++            .and_then(|data| data.get("token"))
++            .and_then(serde_json::Value::as_str)
++            && let Ok(mut identify) = serde_json::from_slice::<serde_json::Value>(&body)
++            && let Some(data) = identify.get_mut("d").and_then(serde_json::Value::as_object_mut)
++         {
++            data.insert(
++               "token".to_owned(),
++               serde_json::Value::String(token.to_owned()),
++            );
++            if let Ok(rewritten) = serde_json::to_vec(&identify) {
++               body = rewritten;
++            }
++         }
++         call.body = body;
++         log::info!("bridge: resume rewritten to identify");
++         Action::Replace(call.encode())
++      },
++      _ => Action::Pass,
 +   }
-+   let Some(data) = value.get_mut("d").and_then(serde_json::Value::as_object_mut) else {
-+      return Action::Pass;
-+   };
-+   if data.remove("qos_token").is_none() {
-+      return Action::Pass;
-+   }
-+   let Ok(body) = serde_json::to_vec(&value) else {
-+      return Action::Pass;
-+   };
-+   call.body = body;
-+   log::info!("bridge: identify qos_token stripped");
-+   Action::Replace(call.encode())
 +}
 +
 +/// Logs the first two hundred inbound host events by number and size, so a
@@ -971,7 +1034,7 @@ index 775c9dd..e736f7e 100644
  /// Whether an `invoke` frame starting with `head` targets `module`.
  pub fn is_module(head: &[u8], module: Module) -> bool {
     let Some((called, _)) = HostCall::target(head) else {
-@@ -285,6 +374,10 @@ fn forget(id: i32) {
+@@ -285,6 +435,10 @@ fn forget(id: i32) {
  /// Takes the events answering [`ask`] out of a dispatch, since
  /// Phoenix's guest knows nothing of their ids.
  pub fn filter(bytes: &[u8]) -> Action {
