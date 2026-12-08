@@ -34,8 +34,8 @@ between Phoenix's Rust guest and its Java host:
   payload, and rewrites READY before the host parses it (guild versions,
   relationship flags, avatar decorations, mute configs, settings proto).
   It also drops the voice and QoS gateway ops the instance closes on, clears
-  presence activities, and turns RESUME into a fresh IDENTIFY so reconnects
-  do not loop.
+  presence activities, and turns RESUME into a fresh IDENTIFY, held until the
+  server's HELLO, so reconnects do not loop.
 - `shims` feature: optional. Rewrites 404 answers for a fixed list of routes
   the instance lacks into 200s with empty-but-valid bodies. Only requests
   aimed at the Spacebar API host are shimmed; everything else keeps its
@@ -109,7 +109,7 @@ client and server on the same wire format.
 | File | Change |
 |---|---|
 | `crates/runtime-mobile/src/discord.rs` | host redirects, gateway payload rewrite, message-body trim, 404 shims, diagnostics |
-| `crates/runtime-mobile/src/host.rs` | host event logging, shim encoder use, name-table hooks, outbound gateway op filtering and RESUME rewrite |
+| `crates/runtime-mobile/src/host.rs` | host event logging, shim encoder use, name-table hooks, outbound gateway op filtering, RESUME rewrite and HELLO hold |
 | `crates/runtime-mobile/src/bridge/mod.rs` | routes gateway frames through the rewrites |
 | `crates/runtime-mobile/src/patches/sink.rs` | rewrites CDN image URIs in UI batches to the Spacebar CDN |
 | `crates/runtime-mobile/src/socket.rs` | rewrites READY before the host parses it |

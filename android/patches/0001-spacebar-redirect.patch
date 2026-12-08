@@ -284,7 +284,7 @@ index 60f0e10..a13567c 100644
  
  /// A guest-to-host UI batch without its 4 zero bytes, and the lock to hold
 diff --git a/crates/runtime-mobile/src/discord.rs b/crates/runtime-mobile/src/discord.rs
-index 7a607b8..32ca8d4 100644
+index 7a607b8..3d584d7 100644
 --- a/crates/runtime-mobile/src/discord.rs
 +++ b/crates/runtime-mobile/src/discord.rs
 @@ -16,8 +16,10 @@ use std::{
@@ -306,7 +306,7 @@ index 7a607b8..32ca8d4 100644
  };
  use serde::Deserialize;
  
-@@ -109,6 +112,436 @@ impl Numbers {
+@@ -109,6 +112,437 @@ impl Numbers {
  /// Far above the counter Phoenix numbers its own requests with.
  const FIRST_ID: i32 = 0x5000_0000;
  
@@ -580,6 +580,7 @@ index 7a607b8..32ca8d4 100644
 +   if ws_numbers().is_none() {
 +      return Action::Pass;
 +   }
++   crate::host::gateway_opened();
 +   let Ok(mut call) = HostCall::decode(frame) else {
 +      return Action::Pass;
 +   };
@@ -743,7 +744,7 @@ index 7a607b8..32ca8d4 100644
  /// A plugin waiting for the user to authorize `client_id` in Phoenix's
  /// authorize screen, and Phoenix's request id once it sends the authorization.
  struct Authorizing {
-@@ -197,29 +630,70 @@ pub fn intercept_call(frame: &[u8]) -> Action {
+@@ -197,29 +631,70 @@ pub fn intercept_call(frame: &[u8]) -> Action {
     ) else {
        return Action::Pass;
     };
@@ -833,7 +834,7 @@ index 7a607b8..32ca8d4 100644
     }
  }
  
-@@ -256,6 +730,23 @@ pub fn filter(bytes: &[u8]) -> Action {
+@@ -256,6 +731,23 @@ pub fn filter(bytes: &[u8]) -> Action {
     let Some(keys) = Numbers::get() else {
        return Action::Pass;
     };
@@ -874,10 +875,10 @@ index 6dd3783..d5a0086 100644
        Ok(Some(build)) => {
           log::info!("discord update: {} is ready", build.version_code);
 diff --git a/crates/runtime-mobile/src/host.rs b/crates/runtime-mobile/src/host.rs
-index 775c9dd..80e2625 100644
+index 775c9dd..0f1beb7 100644
 --- a/crates/runtime-mobile/src/host.rs
 +++ b/crates/runtime-mobile/src/host.rs
-@@ -138,6 +138,156 @@ pub fn load() -> Result<(), LoadError> {
+@@ -138,6 +138,193 @@ pub fn load() -> Result<(), LoadError> {
     Ok(())
  }
  
@@ -917,6 +918,28 @@ index 775c9dd..80e2625 100644
 +
 +/// The last cleaned IDENTIFY body, so a reconnect can start a fresh session.
 +static IDENTIFY: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
++/// A cleaned frame waiting for the server's HELLO. The client sends its
++/// reconnect frame before HELLO, and Spacebar closes an IDENTIFY sent that
++/// early, so hold it until HELLO arrives.
++static PENDING: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
++static HELLO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Resets the per-socket gateway state when a new websocket opens.
++pub fn gateway_opened() {
++   HELLO.store(false, std::sync::atomic::Ordering::Release);
++   *PENDING
++      .lock()
++      .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
++}
++
++/// Marks HELLO received and returns the frame held for it, if any.
++pub fn hello_received() -> Option<Vec<u8>> {
++   HELLO.store(true, std::sync::atomic::Ordering::Release);
++   PENDING
++      .lock()
++      .unwrap_or_else(std::sync::PoisonError::into_inner)
++      .take()
++}
 +
 +/// Removes identify keys the server's runtime schema rejects. Spacebar's
 +/// `IdentifySchema` object has no `qos_token` even though its TypeScript
@@ -964,12 +987,20 @@ index 775c9dd..80e2625 100644
 +         *IDENTIFY
 +            .lock()
 +            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(body.clone());
++         call.body = body;
++         let frame = call.encode();
++         if !HELLO.load(std::sync::atomic::Ordering::Acquire) {
++            *PENDING
++               .lock()
++               .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(frame);
++            log::info!("bridge: identify held until HELLO");
++            return Action::Drop;
++         }
 +         if !stripped {
 +            return Action::Pass;
 +         }
-+         call.body = body;
 +         log::info!("bridge: identify qos_token stripped");
-+         Action::Replace(call.encode())
++         Action::Replace(frame)
 +      },
 +      Some(6) => {
 +         let Some(mut body) = IDENTIFY
@@ -996,8 +1027,15 @@ index 775c9dd..80e2625 100644
 +            }
 +         }
 +         call.body = body;
-+         log::info!("bridge: resume rewritten to identify");
-+         Action::Replace(call.encode())
++         if HELLO.load(std::sync::atomic::Ordering::Acquire) {
++            log::info!("bridge: resume rewritten to identify");
++            return Action::Replace(call.encode());
++         }
++         *PENDING
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(call.encode());
++         log::info!("bridge: resume held until HELLO");
++         Action::Drop
 +      },
 +      _ => Action::Pass,
 +   }
@@ -1034,7 +1072,7 @@ index 775c9dd..80e2625 100644
  /// Whether an `invoke` frame starting with `head` targets `module`.
  pub fn is_module(head: &[u8], module: Module) -> bool {
     let Some((called, _)) = HostCall::target(head) else {
-@@ -285,6 +435,10 @@ fn forget(id: i32) {
+@@ -285,6 +472,10 @@ fn forget(id: i32) {
  /// Takes the events answering [`ask`] out of a dispatch, since
  /// Phoenix's guest knows nothing of their ids.
  pub fn filter(bytes: &[u8]) -> Action {
@@ -1141,10 +1179,10 @@ index 9b927cf..8d9897c 100644
        let rewritten = if active {
           patches().rewrite(ops, restored)
 diff --git a/crates/runtime-mobile/src/socket.rs b/crates/runtime-mobile/src/socket.rs
-index 8631035..8d12a14 100644
+index 8631035..255d161 100644
 --- a/crates/runtime-mobile/src/socket.rs
 +++ b/crates/runtime-mobile/src/socket.rs
-@@ -86,7 +86,13 @@ impl Sink for Socket {
+@@ -86,7 +86,11 @@ impl Sink for Socket {
        };
        // iOS has no native staff hook, so the flag rides in on READY instead.
        let staff = cfg!(target_os = "ios") && phoenix_runtime::staff_enabled();
@@ -1153,13 +1191,39 @@ index 8631035..8d12a14 100644
 +      // runs after the host has parsed it. Under spacebar, rewrite the frame
 +      // here, before the host sees it.
 +      let spacebar = cfg!(feature = "spacebar");
-+      if !(staff || spacebar || gateway::listened(ready))
-+         || memmem::find(frame, READY_TAG).is_none()
-+      {
++      if !(staff || spacebar || gateway::listened(ready)) {
           return Action::Pass;
        }
        let Ok(items) = decode_dispatch(frame) else {
-@@ -105,11 +111,28 @@ impl Sink for Socket {
+@@ -94,6 +98,27 @@ impl Sink for Socket {
+       };
+       // Before the host names load, the body alone tells a gateway message.
+       let ws = crate::host::table().and_then(|host| host.event(Event::Ws));
++      for item in &items {
++         let DispatchEvent::Host { event, body, .. } = item.event else {
++            continue;
++         };
++         if ws.is_some_and(|number| event != number) {
++            continue;
++         }
++         let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
++            continue;
++         };
++         if value.get("op").and_then(serde_json::Value::as_i64) == Some(10)
++            && let Some(pending) = crate::host::hello_received()
++         {
++            std::thread::spawn(move || {
++               crate::bridge::invoke(&pending);
++            });
++         }
++      }
++      if memmem::find(frame, READY_TAG).is_none() {
++         return Action::Pass;
++      }
+       let edits = items
+          .iter()
+          .filter_map(|item| {
+@@ -105,11 +130,28 @@ impl Sink for Socket {
              }
              let message = serde_json::from_slice::<Message<'_>>(body).ok()?;
              let data = message.d.filter(|_| message.t == Some("READY"))?.get();
