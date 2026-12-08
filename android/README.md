@@ -28,8 +28,10 @@ between Phoenix's Rust guest and its Java host:
 
 - `spacebar` feature: rewrites Discord hosts (`https://discord.com`,
   `https://cdn.discordapp.com`, `wss://gateway.discord.gg`, and any other
-  outbound frame carrying one) to the configured instance, and strips
-  `qos_token` from the gateway IDENTIFY payload.
+  outbound frame carrying one) to the configured instance, strips
+  `qos_token` from the gateway IDENTIFY payload, and rewrites READY before
+  the host parses it (guild versions, relationship flags, avatar
+  decorations, mute configs, settings proto).
 - `shims` feature: optional. Rewrites 404 answers for a fixed list of routes
   the instance lacks into 200s with empty-but-valid bodies. Only requests
   aimed at the Spacebar API host are shimmed; everything else keeps its
@@ -105,6 +107,9 @@ client and server on the same wire format.
 | `crates/runtime-mobile/src/discord.rs` | host redirects, gateway payload rewrite, 404 shims, diagnostics |
 | `crates/runtime-mobile/src/host.rs` | host event logging, shim encoder use, name-table hooks |
 | `crates/runtime-mobile/src/bridge/mod.rs` | routes gateway frames through the rewrites |
+| `crates/runtime-mobile/src/socket.rs` | rewrites READY before the host parses it |
+| `crates/runtime-mobile/src/spacebar.rs` | READY field fixes used by `socket.rs` |
+| `crates/runtime/src/gateway.rs` | shared READY fill, IDENTIFY key stripping, desktop-only nine-channel cap |
 | `crates/wire/src/names.rs` | registers `WebSocket.open` in the host name table |
 | `crates/wire/src/lib.rs` | `encode_host_event` for bridge-built replies |
 | `crates/runtime/src/remote.rs` | debug shell forced on for these builds |

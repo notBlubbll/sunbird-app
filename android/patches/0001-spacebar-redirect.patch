@@ -1,3 +1,15 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 860c372..a1bd169 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -28,6 +28,7 @@ license = "EUPL-1.2"
+ version = "0.6.9"
+ 
+ [workspace.dependencies]
++flate2 = { default-features = false, features = [ "zlib-rs" ], version = "1" }
+ android_logger          = { default-features = false, version = "0.15" }
+ base64                  = "0.23"
+ crc32fast               = "1"
 diff --git a/crates/loader/Cargo.toml b/crates/loader/Cargo.toml
 index 27fa8fe..d08d276 100644
 --- a/crates/loader/Cargo.toml
@@ -15,6 +27,188 @@ index 27fa8fe..d08d276 100644
 +[features]
 +spacebar = [ "phoenix-runtime/spacebar", "phoenix-runtime-mobile/spacebar", "phoenix-runtime-desktop/spacebar" ]
 +shims = [ "phoenix-runtime-mobile/shims" ]
++
+ [lints]
+ workspace = true
+diff --git a/crates/loader/src/lib.rs b/crates/loader/src/lib.rs
+index f608a66..cefba2d 100644
+--- a/crates/loader/src/lib.rs
++++ b/crates/loader/src/lib.rs
+@@ -19,6 +19,17 @@ use std::{
+    path::PathBuf,
+ };
+ 
++#[cfg(windows)]
++use std::{
++   ffi::c_void,
++   sync::{
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++};
++
+ use phoenix_runtime::{
+    Error,
+    Plugin,
+@@ -35,6 +46,12 @@ use phoenix_runtime::{
+ )]
+ static CONSTRUCTOR: extern "C" fn() = init;
+ 
++/// The one symbol the Spacebar build's host imports, so the OS loads this DLL
++/// at startup without a launcher. Never called.
++#[cfg(windows)]
++#[unsafe(no_mangle)]
++pub extern "system" fn sunbird_imported() {}
++
+ /// # Safety
+ ///
+ /// Only the Windows loader calls this, under its loader lock.
+@@ -47,39 +64,80 @@ pub unsafe extern "system" fn DllMain(
+ ) -> i32 {
+    const DLL_PROCESS_ATTACH: u32 = 1;
+ 
+-   #[link(name = "kernel32")]
+-   unsafe extern "system" {
+-      fn DisableThreadLibraryCalls(module: *mut std::ffi::c_void) -> i32;
+-      fn GetCurrentThread() -> *mut std::ffi::c_void;
+-      fn QueueUserAPC(
+-         function: unsafe extern "system" fn(usize),
+-         thread: *mut std::ffi::c_void,
+-         data: usize,
+-      ) -> u32;
+-   }
+-
+-   // Indexing joins threads, which block on the loader lock DllMain holds
+-   // until it returns. The injector loads this library from an APC on
+-   // Discord's suspended main thread, so an APC queued here runs right after
+-   // LoadLibraryW returns, still before Discord's entry point.
+-   unsafe extern "system" fn hook(_: usize) {
+-      desktop();
+-   }
+-
+-   if reason == DLL_PROCESS_ATTACH {
+-      // SAFETY: `module` is the HINSTANCE handed to DllMain.
+-      unsafe { DisableThreadLibraryCalls(module) };
+-      // SAFETY: `hook` lives as long as the process (this library is never
+-      // unloaded), and the pseudo handle names the calling thread.
+-      if unsafe { QueueUserAPC(hook, GetCurrentThread(), 0) } == 0 {
+-         logging();
++    #[link(name = "kernel32")]
++    unsafe extern "system" {
++       fn DisableThreadLibraryCalls(module: *mut std::ffi::c_void) -> i32;
++       fn GetCurrentThread() -> *mut std::ffi::c_void;
++       fn QueueUserAPC(
++          function: unsafe extern "system" fn(usize),
++          thread: *mut std::ffi::c_void,
++          data: usize,
++       ) -> u32;
++       fn CreateThread(
++          attributes: *const c_void,
++          stack_size: usize,
++          start: unsafe extern "system" fn(*mut c_void) -> u32,
++          parameter: *mut c_void,
++          flags: u32,
++          id: *mut u32,
++       ) -> *mut c_void;
++    }
++
++    // Indexing joins threads, which block on the loader lock DllMain holds
++    // until it returns. The injector loads this library from an APC on
++    // Discord's suspended main thread, so an APC queued here runs right after
++    // LoadLibraryW returns, still before Discord's entry point.
++    static HOOK_CLAIMED: AtomicBool = AtomicBool::new(false);
++
++    fn claim_hook() {
++       if HOOK_CLAIMED.swap(true, Ordering::Relaxed) {
++          return;
++       }
++       desktop();
++    }
++
++    unsafe extern "system" fn hook(_: usize) {
++       claim_hook();
++    }
++
++    // Some machines never enter an alertable wait early enough for the queued
++    // APC (the launcher path depends on one), so the Spacebar build also starts
++    // a plain thread that claims the hook once the loader lock drops. Both
++    // paths call the same guarded entry.
++    #[cfg(feature = "spacebar")]
++    unsafe extern "system" fn hook_thread(_: *mut std::ffi::c_void) -> u32 {
++       claim_hook();
++       0
++    }
++
++    if reason == DLL_PROCESS_ATTACH {
++       // SAFETY: `module` is the HINSTANCE handed to DllMain.
++       unsafe { DisableThreadLibraryCalls(module) };
++       // SAFETY: `hook` lives as long as the process (this library is never
++       // unloaded), and the pseudo handle names the calling thread.
++       if unsafe { QueueUserAPC(hook, GetCurrentThread(), 0) } == 0 {
++          logging();
+          log::error!(
+             "phoenix could not queue its hooks: {}",
+-            std::io::Error::last_os_error()
+-         );
+-      }
+-   }
+-   1
++             std::io::Error::last_os_error()
++          );
++       }
++       #[cfg(feature = "spacebar")]
++       // SAFETY: `hook_thread` lives as long as the process, and a thread
++       // started here begins once the loader lock drops.
++       unsafe {
++          let mut id = 0u32;
++          let _thread = CreateThread(
++             core::ptr::null(),
++             0,
++             hook_thread,
++             core::ptr::null_mut(),
++             0,
++             &mut id,
++          );
++       }
++    }
++    1
+ }
+ 
+ #[cfg(unix)]
+@@ -109,6 +167,13 @@ extern "C" fn init() {
+ /// phoenix on a thread.
+ #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+ fn desktop() {
++   // The Spacebar build leaves a marker here, so whether the hooks ran can be
++   // checked without depending on where stderr goes.
++   #[cfg(feature = "spacebar")]
++   if let Some(dir) = std::env::var_os("TEMP") {
++      let marker = std::path::PathBuf::from(dir).join(format!("sunbird-hook-{}.txt", std::process::id()));
++      let _ = std::fs::write(marker, "desktop() entered");
++   }
+    logging();
+    #[cfg(windows)]
+    windows::name_timezone();
+diff --git a/crates/runtime-desktop/Cargo.toml b/crates/runtime-desktop/Cargo.toml
+index 83940e8..68ac0de 100644
+--- a/crates/runtime-desktop/Cargo.toml
++++ b/crates/runtime-desktop/Cargo.toml
+@@ -18,6 +18,7 @@ serde              = { workspace = true }
+ serde_json         = { workspace = true }
+ 
+ [target.'cfg(windows)'.dependencies]
++flate2              = { workspace = true }
+ brotli-decompressor = "5"
+ sha2                = { default-features = false, version = "0.11" }
+ tar                 = { default-features = false, version = "0.4" }
+@@ -25,5 +26,8 @@ tar                 = { default-features = false, version = "0.4" }
+ [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+ libc = { workspace = true }
+ 
++[features]
++spacebar = []
 +
  [lints]
  workspace = true
@@ -636,10 +830,18 @@ index 775c9dd..e736f7e 100644
        .lock()
        .unwrap_or_else(PoisonError::into_inner)
 diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
-index 9ccb43a..37834ba 100644
+index 9ccb43a..d8c4ad5 100644
 --- a/crates/runtime-mobile/src/lib.rs
 +++ b/crates/runtime-mobile/src/lib.rs
-@@ -197,6 +197,7 @@ impl Platform for Mobile {
+@@ -22,6 +22,7 @@ mod patches;
+ mod picker;
+ mod settings;
+ mod socket;
++#[cfg(feature = "spacebar")] mod spacebar;
+ #[cfg(target_os = "android")] mod staff;
+ #[cfg(target_os = "android")] mod store;
+ 
+@@ -197,6 +198,7 @@ impl Platform for Mobile {
           if let Err(err) = host::load() {
              log::error!("host names: {err}");
           }
@@ -647,6 +849,216 @@ index 9ccb43a..37834ba 100644
        });
        #[cfg(target_os = "android")]
        phoenix_runtime::initial_plugins::start_downloads();
+diff --git a/crates/runtime-mobile/src/socket.rs b/crates/runtime-mobile/src/socket.rs
+index 8631035..8d12a14 100644
+--- a/crates/runtime-mobile/src/socket.rs
++++ b/crates/runtime-mobile/src/socket.rs
+@@ -86,7 +86,13 @@ impl Sink for Socket {
+       };
+       // iOS has no native staff hook, so the flag rides in on READY instead.
+       let staff = cfg!(target_os = "ios") && phoenix_runtime::staff_enabled();
+-      if !(staff || gateway::listened(ready)) || memmem::find(frame, READY_TAG).is_none() {
++      // READY never passes through the registry, so the shared filler there
++      // runs after the host has parsed it. Under spacebar, rewrite the frame
++      // here, before the host sees it.
++      let spacebar = cfg!(feature = "spacebar");
++      if !(staff || spacebar || gateway::listened(ready))
++         || memmem::find(frame, READY_TAG).is_none()
++      {
+          return Action::Pass;
+       }
+       let Ok(items) = decode_dispatch(frame) else {
+@@ -105,11 +111,28 @@ impl Sink for Socket {
+             }
+             let message = serde_json::from_slice::<Message<'_>>(body).ok()?;
+             let data = message.d.filter(|_| message.t == Some("READY"))?.get();
+-            let intercepted = gateway::intercept(ready, data);
+-            let marked = staff
+-               .then(|| with_staff(intercepted.as_deref().unwrap_or(data)))
+-               .flatten();
+-            let json = marked.or(intercepted)?;
++            #[cfg(feature = "spacebar")]
++            let filled = gateway::spacebar_fill_ready(data);
++            #[cfg(feature = "spacebar")]
++            let base = filled.as_deref().unwrap_or(data);
++            #[cfg(not(feature = "spacebar"))]
++            let base = data;
++            #[cfg(feature = "spacebar")]
++            let sanitised = crate::spacebar::ready(base);
++            #[cfg(feature = "spacebar")]
++            let base = sanitised.as_deref().unwrap_or(base);
++            let mut json = base.to_owned();
++            if let Some(replaced) = gateway::intercept(ready, &json) {
++               json = replaced;
++            }
++            if staff
++               && let Some(marked) = with_staff(&json)
++            {
++               json = marked;
++            }
++            if json.as_str() == data {
++               return None;
++            }
+             let start = data.as_ptr().addr() - body.as_ptr().addr();
+             let head = &frame[item.offset..item.offset + item.len - body.len()];
+             let mut out = Vec::with_capacity(head.len() + body.len() - data.len() + json.len());
+diff --git a/crates/runtime-mobile/src/spacebar.rs b/crates/runtime-mobile/src/spacebar.rs
+new file mode 100644
+index 0000000..2b08882
+--- /dev/null
++++ b/crates/runtime-mobile/src/spacebar.rs
+@@ -0,0 +1,151 @@
++//! READY fixes for the Spacebar instance, applied before Phoenix's own
++//! session handler parses the frame. The host applies READY itself, so the
++//! registry hook in `phoenix_runtime::gateway` runs too late for these.
++
++use serde_json::{
++   Map,
++   Value,
++};
++
++/// Discord's default AFK timeout, in seconds.
++const AFK_TIMEOUT: u64 = 300;
++
++const VOICE_FLAGS: [&str; 7] =
++   ["deaf", "mute", "self_deaf", "self_mute", "self_video", "self_stream", "suppress"];
++
++/// Fixes the READY payload's `d` object, or returns `None` when it is not an
++/// object or nothing changed.
++pub fn ready(text: &str) -> Option<String> {
++   let mut data = serde_json::from_str::<Value>(text).ok()?;
++   let object = data.as_object_mut()?;
++   // Spacebar's settings proto does not carry the coachmark dismissals the
++   // client writes locally, so applying it brings the "new feature" notices
++   // back on every connection.
++   object.remove("user_settings_proto");
++   object.remove("user_settings_proto_json");
++   if let Some(Value::Array(guilds)) = object.get_mut("guilds") {
++      for guild in guilds {
++         guild_fix(guild);
++      }
++   }
++   if let Some(Value::Array(relationships)) = object.get_mut("relationships") {
++      for relationship in relationships {
++         relationship_fix(relationship);
++      }
++   }
++   decorations(&mut data);
++   mute_configs(&mut data);
++   let out = serde_json::to_string(&data).ok()?;
++   (out != text).then_some(out)
++}
++
++/// Spacebar sends a guild's `version` as a string where Discord sends a
++/// number, and Phoenix drops a READY whose guilds don't decode. Spacebar also
++/// sends `null` for some flags Phoenix reads as true or false, and `-1` for a
++/// guild's AFK timeout, which Phoenix reads as a count of seconds.
++fn guild_fix(guild: &mut Value) {
++   if let Some(version) = guild.get_mut("version")
++      && let Value::String(text) = version
++   {
++      *version = text.parse::<u64>().map_or(Value::Null, Value::from);
++   }
++   let fields = if guild.get("properties").is_some_and(Value::is_object) {
++      &mut guild["properties"]
++   } else {
++      &mut *guild
++   };
++   force_bools(fields, &["premium_progress_bar_enabled"]);
++   afk_timeout(fields);
++   if let Some(Value::Array(states)) = guild.get_mut("voice_states") {
++      for state in states {
++         force_bools(state, &VOICE_FLAGS);
++      }
++   }
++}
++
++/// Sets a negative `afk_timeout` to Discord's default.
++fn afk_timeout(fields: &mut Value) {
++   if let Some(timeout) = fields.get_mut("afk_timeout")
++      && timeout.as_i64().is_some_and(i64::is_negative)
++   {
++      *timeout = Value::from(AFK_TIMEOUT);
++   }
++}
++
++/// Sets each of `keys` that is present but not true or false to false.
++fn force_bools(fields: &mut Value, keys: &[&str]) -> bool {
++   let Value::Object(fields) = fields else {
++      return false;
++   };
++   let mut changed = false;
++   for &key in keys {
++      if fields.get(key).is_some_and(|value| !value.is_boolean()) {
++         fields.insert(key.to_owned(), Value::Bool(false));
++         changed = true;
++      }
++   }
++   changed
++}
++
++/// Spacebar sends `null` for a relationship's spam and stranger flags, and
++/// Phoenix drops every friend from READY when one doesn't decode.
++fn relationship_fix(relationship: &mut Value) -> bool {
++   force_bools(relationship, &["is_spam_request", "stranger_request"])
++}
++
++/// Spacebar's own avatar decorations have short SKU ids where Discord's are
++/// snowflakes, and Phoenix drops the whole DM whose recipient wears one. The
++/// id is rebuilt from the asset hash, with bit 60 set for a snowflake's length,
++/// the same way the Spacebar plugin does so it can still find the image.
++fn decorations(value: &mut Value) {
++   match value {
++      Value::Array(items) => items.iter_mut().for_each(decorations),
++      Value::Object(fields) => {
++         if let Some(Value::Object(decoration)) = fields.get_mut("avatar_decoration_data")
++            && let Some(sku) = decoration_sku(decoration)
++         {
++            decoration.insert("sku_id".to_owned(), Value::String(sku));
++         }
++         fields.values_mut().for_each(decorations);
++      },
++      _ => {},
++   }
++}
++
++fn decoration_sku(decoration: &Map<String, Value>) -> Option<String> {
++   let sku = decoration.get("sku_id").and_then(Value::as_str).unwrap_or_default();
++   if sku.len() >= 17 && sku.bytes().all(|b| b.is_ascii_digit()) {
++      return None;
++   }
++   let asset = decoration.get("asset")?.as_str()?;
++   let hex = asset.strip_prefix("a_").unwrap_or(asset).get(..15)?;
++   u64::from_str_radix(hex, 16).ok().map(|id| (id | 1 << 60).to_string())
++}
++
++/// Spacebar writes `mute_config.end_time` as unix milliseconds where Discord's
++/// schema reads an RFC 3339 string, and sends `null` for the window. Phoenix
++/// drops the whole READY over the first one, so drop the field instead: both
++/// are `Option`s and read as absent.
++fn mute_configs(value: &mut Value) {
++   match value {
++      Value::Object(map) => {
++         if let Some(config) = map.get_mut("mute_config").and_then(Value::as_object_mut) {
++            if config.get("end_time").is_some_and(Value::is_number) {
++               config.remove("end_time");
++            }
++            if config.get("selected_time_window").is_some_and(Value::is_null) {
++               config.remove("selected_time_window");
++            }
++         }
++         for child in map.values_mut() {
++            mute_configs(child);
++         }
++      },
++      Value::Array(list) => {
++         for child in list {
++            mute_configs(child);
++         }
++      },
++      _ => {},
++   }
++}
 diff --git a/crates/runtime/Cargo.toml b/crates/runtime/Cargo.toml
 index 7eebde0..46e8bee 100644
 --- a/crates/runtime/Cargo.toml
@@ -659,6 +1071,505 @@ index 7eebde0..46e8bee 100644
  
  [lints]
  workspace = true
+diff --git a/crates/runtime/src/gateway.rs b/crates/runtime/src/gateway.rs
+index 73ced26..8651bb0 100644
+--- a/crates/runtime/src/gateway.rs
++++ b/crates/runtime/src/gateway.rs
+@@ -1,4 +1,4 @@
+-use std::{
++﻿use std::{
+    cell::Cell,
+    ffi::c_void,
+    panic::{
+@@ -231,8 +231,113 @@ struct FrameOp {
+    op: u32,
+ }
+ 
++/// Logs the first IDENTIFY once with every secret value redacted, so the
++/// payload can be replayed against the instance byte for byte. Only `token`
++/// and `qos_token` carry credentials; every other value is kept as-is.
++#[cfg(feature = "spacebar")]
++fn log_identify_payload(frame_json: &str) {
++   static LOGGED: AtomicBool = AtomicBool::new(false);
++   if LOGGED.swap(true, Ordering::Relaxed) {
++      return;
++   }
++   let Ok(mut value) = serde_json::from_str::<serde_json::Value>(frame_json) else {
++      return;
++   };
++   let Some(data) = value.get_mut("d").and_then(serde_json::Value::as_object_mut) else {
++      return;
++   };
++   let redact = |v: &mut serde_json::Value| {
++      if let Some(s) = v.as_str() {
++         *v = serde_json::Value::String(format!("<redacted str {}>", s.len()));
++      }
++   };
++   if let Some(token) = data.get_mut("token") {
++      redact(token);
++   }
++   if let Some(qos) = data.get_mut("qos_token") {
++      redact(qos);
++   }
++   log::info!("gateway send: identify payload {}", value);
++}
++
++/// Logs the first IDENTIFY's key names and value kinds once, never the values
++/// themselves (the token travels inside). A Spacebar schema rejection closes the
++/// socket with 4002 long before the client explains anything, so the key list
++/// is what a rejection has to be read from.
++#[cfg(feature = "spacebar")]
++fn log_identify_shape(frame_json: &str) {
++   static LOGGED: AtomicBool = AtomicBool::new(false);
++   if LOGGED.swap(true, Ordering::Relaxed) {
++      return;
++   }
++   let Ok(value) = serde_json::from_str::<serde_json::Value>(frame_json) else {
++      return;
++   };
++   if value.get("op").and_then(serde_json::Value::as_i64) != Some(2) {
++      return;
++   }
++   let kind = |v: &serde_json::Value| match v {
++      serde_json::Value::Object(map) => format!("obj[{}]", map.len()),
++      serde_json::Value::Array(list) => format!("arr[{}]", list.len()),
++serde_json::Value::String(_) => "str".to_owned(),
++      serde_json::Value::Number(_) => "num".to_owned(),
++      serde_json::Value::Bool(_) => "bool".to_owned(),
++      _ => "other".to_owned(),
++   };
++   let Some(fields) = value.get("d").and_then(serde_json::Value::as_object) else {
++      return;
++   };
++   // Token length and dot count only: enough to tell a Spacebar token from the
++   // short dotted Discord one the chooser keeps resuming, without the value.
++   if let Some(token) = fields.get("token").and_then(serde_json::Value::as_str) {
++      log::info!(
++         "gateway send: identify token len {} dots {}",
++         token.len(),
++         token.matches('.').count(),
++      );
++   }
++   let mut out = fields
++      .iter()
++      .map(|(key, value)| format!("{key}:{}", kind(value)))
++      .collect::<Vec<_>>();
++   for (key, value) in fields {
++      if let Some(inner) = value.as_object() {
++         let names = inner.keys().cloned().collect::<Vec<_>>().join(",");
++         out.push(format!("{key}.keys={names}"));
++      }
++   }
++   log::info!("gateway send: identify shape {}", out.join("  "));
++}
++
++/// Drops IDENTIFY keys the Spacebar instance refuses. Its `IdentifySchema`
++/// object has no `qos_token` even though the TypeScript interface does, and an
++/// unknown top-level key closes the socket with 4002, which the client reports
++/// as `AuthFailed` right after HELLO.
++#[cfg(feature = "spacebar")]
++fn strip_spacebar_identify_keys(frame_json: &str) -> Option<String> {
++   let Ok(mut value) = serde_json::from_str::<serde_json::Value>(frame_json) else {
++      return None;
++   };
++   if value.get("op").and_then(serde_json::Value::as_i64) != Some(2) {
++      return None;
++   }
++   let data = value.get_mut("d").and_then(serde_json::Value::as_object_mut)?;
++   if data.remove("qos_token").is_none() {
++      return None;
++   }
++   serde_json::to_string(&value).ok()
++}
++
+ #[must_use]
+ pub fn observe_send(frame_json: &str) -> SendAction {
++#[cfg(feature = "spacebar")]
++   {
++      log_identify_payload(frame_json);
++      if let Some(rewritten) = strip_spacebar_identify_keys(frame_json) {
++         log::info!("gateway send: identify qos_token stripped");
++         return SendAction::Replace(rewritten);
++      }
++   }
+    if SEND_HOOK_COUNT.load(Ordering::Acquire) == 0 || IN_JS.get() {
+       return SendAction::Pass;
+    }
+@@ -591,6 +696,35 @@ unsafe fn run_detour(
+    // SAFETY: forwarded to the hooked handler unchanged or with replaced data.
+    let call = |event: &GatewayEvent| unsafe { original(store, event, ctx) };
+ 
++   // For the Spacebar build, patch the READY payload in-place before any
++   // consumer (session handler or state reducer) sees it. This runs before
++   // the early-return for unlisted events so the fix applies even without a
++   // registered plugin hook.
++   #[cfg(feature = "spacebar")]
++   let spacebar_fixed: Option<String>;
++   #[cfg(feature = "spacebar")]
++   let event = {
++      spacebar_fixed = if name == "READY" {
++         data().and_then(|d| spacebar_fill_ready(d))
++      } else {
++         None
++      };
++      if let Some(ref fixed) = spacebar_fixed {
++         log::info!("gateway dispatch: READY patched ({} bytes)", fixed.len());
++         &GatewayEvent {
++            data: RawStr {
++               ptr: fixed.as_ptr(),
++               len: fixed.len(),
++            },
++            ..*event
++         }
++      } else {
++         event
++      }
++   };
++   #[cfg(feature = "spacebar")]
++   let data = || unsafe { text(event.data) };
++
+    let listened = gateway.hooked[id.index()].load(Ordering::Acquire) != 0;
+    let (true, Some(state), false) = (listened, STATE.get(), IN_JS.get()) else {
+       return call(event);
+@@ -699,3 +833,338 @@ fn run_js<T>(
+       },
+    }
+ }
++
++/// Patches the READY payload bytes in-place (same-length replacements so all
++/// borrow sub-slices remain valid) for fields the Spacebar instance sends as
++/// null but Phoenix's decoder requires typed.
++///
++/// Returns `Some(patched)` only when at least one replacement was made and the
++/// patched string is the same byte length as the input.
++#[cfg(feature = "spacebar")]
++pub fn spacebar_fill_ready(text: &str) -> Option<String> {
++   // Two Spacebar shapes break Phoenix's decoder:
++   // - nullable fields sent as `"key":null` where the client's type is not an
++   //   `Option`; serde treats a missing member as absent, so the pair is
++   //   removed.
++   // - `mute_config.end_time` sent as unix milliseconds where Discord's schema
++   //   reads an RFC 3339 string; removing it leaves the `Option` at `None`.
++   // Both are blanked with spaces, keeping the byte length identical so
++   // borrowed sub-slices stay valid.
++   let src = text.as_bytes();
++   let mut out = src.to_vec();
++   let mut changed = false;
++   let mut i = 0usize;
++   while i + 6 <= out.len() {
++      if &out[i..i + 6] == b"\":null" {
++         // i is the key's closing quote. Walk back to its opening quote.
++         let mut start = i;
++         if start == 0 {
++            i += 1;
++            continue;
++         }
++         start -= 1;
++         while start > 0 && out[start - 1] != b'"' {
++            start -= 1;
++         }
++         if start > 0 {
++            start -= 1;
++         }
++         // Only elide a real member: the character before `start` must be a
++         // brace, comma, or a space left by an earlier elision. Never a
++         // string's first byte.
++         let before = if start > 0 { out[start - 1] } else { b'{' };
++         if before == b'{' || before == b',' || before == b' ' {
++            i = blank_member(&mut out, start, i + 6);
++            changed = true;
++            continue;
++         }
++      }
++      i += 1;
++   }
++   // Drop numeric `end_time` members (Spacebar's unix milliseconds).
++   let mut i = 0usize;
++   while i + 10 <= out.len() {
++      if &out[i..i + 10] == b"\"end_time\"" {
++         let mut j = i + 10;
++         while j < out.len() && matches!(out[j], b' ' | b'\t') {
++            j += 1;
++         }
++         if j < out.len() && out[j] == b':' {
++            j += 1;
++            while j < out.len() && matches!(out[j], b' ' | b'\t') {
++               j += 1;
++            }
++            if j < out.len() && (out[j] == b'-' || out[j].is_ascii_digit()) {
++               let mut end = j + 1;
++               while end < out.len() && matches!(out[end], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
++               {
++                  end += 1;
++               }
++               // Only a bare number member: the value must end the member.
++               let mut after = end;
++               while after < out.len() && matches!(out[after], b' ' | b'\t' | b'\r' | b'\n') {
++                  after += 1;
++               }
++               if after < out.len() && (out[after] == b',' || out[after] == b'}') {
++                  i = blank_member(&mut out, i, end);
++                  changed = true;
++                  continue;
++               }
++            }
++         }
++      }
++      i += 1;
++   }
++   // Only the desktop decoder needs the nine-channel cap; the Android build
++   // decodes the whole list and capping it would hide DMs.
++   #[cfg(not(any(target_os = "android", target_os = "ios")))]
++   {
++      changed |= cap_private_channels(&mut out);
++   }
++   if !changed {
++      return None;
++   }
++   String::from_utf8(out).ok()
++}
++
++/// The most private channels the desktop READY decoder accepts. Build 2498
++/// reads `private_channels` as a fixed 9-element array: a tenth makes the
++/// member's parse end early with "trailing characters" at its comma, and the
++/// whole READY fails to apply. Keep the nine with the newest
++/// `last_message_id` and blank the rest in place, so the session hydrates;
++/// later `CHANNEL_CREATE` frames can carry the dropped ones. Android's decoder
++/// takes the full list, so this is desktop-only.
++#[cfg(all(feature = "spacebar", not(any(target_os = "android", target_os = "ios"))))]
++const PRIVATE_CHANNELS: usize = 9;
++
++/// Blanks every private channel past the ninth, scoring by `last_message_id`.
++#[cfg(all(feature = "spacebar", not(any(target_os = "android", target_os = "ios"))))]
++fn cap_private_channels(out: &mut [u8]) -> bool {
++   let key = b"\"private_channels\":[";
++   let Some(at) = find_bytes(out, key) else {
++      return false;
++   };
++   let array = at + key.len() - 1;
++   let Some(end) = matching_bracket(out, array) else {
++      return false;
++   };
++   let mut elements = Vec::<(usize, usize, u64)>::new();
++   let mut depth = 1usize;
++   let mut start = None;
++   let mut i = array + 1;
++   while i < end {
++      match out[i] {
++         b'"' => i = skip_string(out, i),
++         b'{' => {
++            if depth == 1 {
++               start = Some(i);
++            }
++            depth += 1;
++         },
++         b'}' => {
++            depth -= 1;
++            if depth == 1
++               && let Some(s) = start.take()
++            {
++               elements.push((s, i + 1, last_message_id(&out[s..=i])));
++            }
++         },
++         b'[' => depth += 1,
++         b']' => depth -= 1,
++         _ => {},
++      }
++      i += 1;
++   }
++   if elements.len() <= PRIVATE_CHANNELS {
++      return false;
++   }
++   let mut order = (0..elements.len()).collect::<Vec<_>>();
++   order.sort_unstable_by(|&a, &b| elements[b].2.cmp(&elements[a].2).then(a.cmp(&b)));
++   let mut keep = vec![false; elements.len()];
++   for &index in order.iter().take(PRIVATE_CHANNELS) {
++      keep[index] = true;
++   }
++   let mut changed = false;
++   for (index, &(s, e, _)) in elements.iter().enumerate() {
++      if keep[index] {
++         continue;
++      }
++      let (mut from, mut to) = (s, e);
++      let mut after = e;
++      while after < end && matches!(out[after], b' ' | b'\t' | b'\r' | b'\n') {
++         after += 1;
++      }
++      if after < end && out[after] == b',' {
++         to = after + 1;
++      } else {
++         let mut before = s;
++         while before > array + 1 && matches!(out[before - 1], b' ' | b'\t' | b'\r' | b'\n') {
++            before -= 1;
++         }
++         if before > array + 1 && out[before - 1] == b',' {
++            from = before - 1;
++         }
++      }
++      for byte in &mut out[from..to] {
++         *byte = b' ';
++      }
++      changed = true;
++   }
++   changed
++}
++
++#[cfg(all(feature = "spacebar", not(any(target_os = "android", target_os = "ios"))))]
++fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
++   haystack
++      .windows(needle.len())
++      .position(|window| window == needle)
++}
++
++/// The index of the closing quote of the string starting at `at`.
++#[cfg(all(feature = "spacebar", not(any(target_os = "android", target_os = "ios"))))]
++fn skip_string(bytes: &[u8], at: usize) -> usize {
++   let mut i = at + 1;
++   while i < bytes.len() {
++      match bytes[i] {
++         b'\\' => i += 2,
++         b'"' => return i,
++         _ => i += 1,
++      }
++   }
++   i
++}
++
++#[cfg(all(feature = "spacebar", not(any(target_os = "android", target_os = "ios"))))]
++fn matching_bracket(bytes: &[u8], at: usize) -> Option<usize> {
++   let mut depth = 0usize;
++   let mut i = at;
++   while i < bytes.len() {
++      match bytes[i] {
++         b'"' => i = skip_string(bytes, i),
++         b'[' => depth += 1,
++         b']' => {
++            depth -= 1;
++            if depth == 0 {
++               return Some(i);
++            }
++         },
++         _ => {},
++      }
++      i += 1;
++   }
++   None
++}
++
++#[cfg(all(feature = "spacebar", not(any(target_os = "android", target_os = "ios"))))]
++fn last_message_id(element: &[u8]) -> u64 {
++   let key = b"\"last_message_id\":\"";
++   let Some(at) = find_bytes(element, key) else {
++      return 0;
++   };
++   let mut value = 0u64;
++   let mut i = at + key.len();
++   while i < element.len() && element[i].is_ascii_digit() {
++      value = value
++         .saturating_mul(10)
++         .saturating_add(u64::from(element[i] - b'0'));
++      i += 1;
++   }
++   value
++}
++
++/// Blanks the member at `start` (the key's opening quote) through `value_end`
++/// with spaces, taking the separating comma on whichever side the member has.
++/// Returns the index to resume scanning at.
++#[cfg(feature = "spacebar")]
++fn blank_member(out: &mut [u8], start: usize, value_end: usize) -> usize {
++   let mut end = value_end;
++   let had_comma = end < out.len() && out[end] == b',';
++   if had_comma {
++      end += 1;
++   }
++   // Last member (no trailing comma): blank the comma that separates it from
++   // the previous member, skipping spaces left by earlier elisions, or the
++   // object would end in a trailing comma.
++   let mut from = start;
++   if !had_comma {
++      let mut j = start;
++      while j > 0 && out[j - 1] == b' ' {
++         j -= 1;
++      }
++      from = if j > 0 && out[j - 1] == b',' {
++         j - 1
++      } else {
++         j
++      };
++   }
++   for byte in &mut out[from..end] {
++      *byte = b' ';
++   }
++   end
++}
++
++#[cfg(all(test, feature = "spacebar"))]
++mod spacebar_tests {
++   use super::spacebar_fill_ready;
++
++   const READY: &str = r#"{"relationships":[{"id":"1","is_spam_request":null,"note":null}],"user_guild_settings":{"entries":[{"channel_overrides":[{"muted":true,"channel_id":"2","mute_config":{"end_time":2846073951693,"selected_time_window":1073741824}}]}]}}"#;
++
++   #[test]
++   fn drops_null_members() {
++      let out = spacebar_fill_ready(READY).expect("changed");
++      assert_eq!(out.len(), READY.len());
++      let value: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
++      assert!(value["relationships"][0].get("is_spam_request").is_none());
++      assert!(value["relationships"][0].get("note").is_none());
++      assert_eq!(value["relationships"][0]["id"], "1");
++   }
++
++   #[test]
++   fn drops_numeric_end_time() {
++      let out = spacebar_fill_ready(READY).expect("changed");
++      let value: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
++      let config = &value["user_guild_settings"]["entries"][0]["channel_overrides"][0]["mute_config"];
++      assert!(config.get("end_time").is_none());
++      assert_eq!(config["selected_time_window"], 1073741824);
++   }
++
++   #[test]
++   fn keeps_end_time_when_it_is_a_string() {
++      let text = r#"{"mute_config":{"end_time":"2026-12-07T00:00:00+00:00"}}"#;
++      assert!(spacebar_fill_ready(text).is_none());
++   }
++
++   fn channels(ids: impl IntoIterator<Item = u64>) -> String {
++      let list = ids
++         .into_iter()
++         .map(|id| format!(r#"{{"id":"{id}","last_message_id":"{id}","type":1,"recipients":[]}}"#))
++         .collect::<Vec<_>>()
++         .join(",");
++      format!(r#"{{"private_channels":[{list}],"x":1}}"#)
++   }
++
++   #[test]
++   fn caps_private_channels_at_nine() {
++      let text = channels(1..=12);
++      let out = spacebar_fill_ready(&text).expect("changed");
++      assert_eq!(out.len(), text.len());
++      let value: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
++      let list = value["private_channels"].as_array().expect("array");
++      let kept = list
++         .iter()
++         .map(|channel| channel["last_message_id"].as_str().unwrap())
++         .collect::<Vec<_>>();
++      assert_eq!(kept, ["4", "5", "6", "7", "8", "9", "10", "11", "12"]);
++   }
++
++   #[test]
++   fn caps_private_channels_when_the_last_is_dropped() {
++      let mut ids = (10..=20).collect::<Vec<_>>();
++      ids.push(1);
++      let text = channels(ids);
++      let out = spacebar_fill_ready(&text).expect("changed");
++      let value: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
++      assert_eq!(value["private_channels"].as_array().unwrap().len(), 9);
++   }
++}
++
 diff --git a/crates/runtime/src/remote.rs b/crates/runtime/src/remote.rs
 index c580de7..0c39dcd 100644
 --- a/crates/runtime/src/remote.rs
