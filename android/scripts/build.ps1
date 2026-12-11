@@ -46,13 +46,17 @@ try {
    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
    # Official plugin bundles for the catalog, CRC-checked against version.json.
-   $plugins = Join-Path $repo "web\plugins"
+$plugins = Join-Path $repo "web\plugins"
    New-Item -ItemType Directory -Force $plugins | Out-Null
    $version = Invoke-RestMethod "https://assets.sunbird.tools/version.json"
+   # gif-names imports sunbird:plugin/ui@0.1.0, which this loader build does
+   # not link; loading it only logs an error, so leave it out.
+   $skip = @("gif-names.wasm")
    $files = @()
    foreach ($name in $version.plugins.PSObject.Properties.Name) { $files += "$name.js" }
    foreach ($name in $version.wasm_plugins.PSObject.Properties.Name) { $files += "$name.wasm" }
    foreach ($file in $files) {
+      if ($skip -contains $file) { continue }
       $dest = Join-Path $plugins $file
       if (-not (Test-Path $dest)) {
          Invoke-WebRequest "https://assets.sunbird.tools/plugins/$file" -OutFile $dest
@@ -69,7 +73,7 @@ try {
 
    $pluginArgs = @()
    foreach ($file in $files) {
-      if ($file -like "example.*") { continue }
+      if ($file -like "example.*" -or $skip -contains $file) { continue }
       $pluginArgs += "--plugin"
       $pluginArgs += (Join-Path $plugins $file)
    }

@@ -21,6 +21,9 @@ Known gaps are server-side routes the instance does not implement; the `shims`
 feature (off by default) answers those with empty data so the client does not
 stall mid-hydration. See [docs/spacebar-incompatibilities.md](docs/spacebar-incompatibilities.md).
 
+`gif-names.wasm` is left out of the build: its bundle imports a newer plugin
+UI interface than this loader links, so it only logs a load error.
+
 ## How it works
 
 The patch set (see `patches/`) touches Sunbird's mobile bridge, which sits

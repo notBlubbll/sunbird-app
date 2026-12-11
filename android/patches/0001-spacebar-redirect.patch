@@ -1104,7 +1104,7 @@ index 9ccb43a..d8c4ad5 100644
        #[cfg(target_os = "android")]
        phoenix_runtime::initial_plugins::start_downloads();
 diff --git a/crates/runtime-mobile/src/patches/sink.rs b/crates/runtime-mobile/src/patches/sink.rs
-index 9b927cf..8d9897c 100644
+index 9b927cf..3909ed5 100644
 --- a/crates/runtime-mobile/src/patches/sink.rs
 +++ b/crates/runtime-mobile/src/patches/sink.rs
 @@ -156,6 +156,41 @@ fn track(ops: &[Op], debug: bool) {
@@ -1164,12 +1164,16 @@ index 9b927cf..8d9897c 100644
           let root = ROOT_ID.load(Ordering::Acquire);
           if !debug && root != 0 && memmem::find(batch, &root.to_le_bytes()).is_none() {
              return Action::Pass;
-@@ -197,8 +237,13 @@ impl Sink for PatchSink {
+@@ -197,8 +237,17 @@ impl Sink for PatchSink {
        if !active && (debug || root == 0 || memmem::find(batch, &root.to_le_bytes()).is_some()) {
           track(&ops, debug);
        }
 +      #[cfg(feature = "spacebar")]
 +      let cdn = has_cdn_uri && rewrite_cdn_uris(&mut ops);
++      #[cfg(feature = "spacebar")]
++      if cdn {
++         log::info!("bridge: CDN image URIs rewritten");
++      }
 +      #[cfg(not(feature = "spacebar"))]
 +      let cdn = false;
        let restored = restore_originals(&mut ops)
